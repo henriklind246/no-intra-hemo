@@ -34,6 +34,7 @@ status "interrupted"; ``resume`` then continues at exactly the next batch.
 from __future__ import annotations
 
 import contextlib
+import csv
 import json
 import logging
 import math
@@ -55,7 +56,9 @@ from ..data.provenance import provenance
 from ..data.splits import Split
 from ..models import build_model, predict_field
 from .config import TrainConfig
-from .metrics import FieldMetrics
+from .metrics import SAC_METRICS, METRICS, FieldMetrics
+from .symmetry import (check_invariant_inputs, random_orthogonal, transform_inputs, transform_targets,
+                       untransform_outputs)
 
 log = logging.getLogger("aneug.train")
 
@@ -127,6 +130,18 @@ def make_model(name: str, model_config: dict, norm: Normalization) -> torch.nn.M
                        **model_config)
 
 
+def augment_batch(b: dict, cfg: TrainConfig, step: int) -> dict:
+    """Rotate (and maybe mirror) each item of a training batch: coordinates and velocity.
+
+    The matrices depend only on (seed, step), so a resumed run sees the same ones.
+    """
+    rng = np.random.default_rng([cfg.seed, step, 7])
+    R = random_orthogonal(rng, b["inputs"].shape[0], reflections=cfg.augment == "rotation_reflection",
+                          max_angle=cfg.augment_max_angle)
+    R = torch.as_tensor(R, dtype=torch.float32, device=b["inputs"].device)
+    return {**b, "inputs": transform_inputs(b["inputs"], R), "targets": transform_targets(b["targets"], R)}
+
+
 def loss_fn(cfg: TrainConfig, device: torch.device):
     w = torch.tensor([1.0, 1.0, 1.0, cfg.pressure_weight], device=device)
     w = w / w.mean()
@@ -144,40 +159,97 @@ def loss_fn(cfg: TrainConfig, device: torch.device):
 # --- evaluation ----------------------------------------------------------------
 
 
+def _fields(dataset: FullField, device: torch.device, num_workers: int):
+    """Yield each (case, snapshot) field of ``dataset`` as the list of its chunks, on ``device``."""
+    loader = DataLoader(dataset, batch_size=None, **{k: v for k, v in _loader_kwargs(num_workers, device).items()
+                                                      if k != "persistent_workers"})
+    field, key = [], None
+    # FullField yields the chunks of each (case, snapshot) consecutively.
+    for item in loader:
+        k = (int(item["case"]), tuple(item["snapshots"].tolist()))
+        if field and k != key:
+            yield field
+            field = []
+        field.append(_to(item, device))
+        key = k
+    if field:
+        yield field
+
+
+def _predict(model, field, device, amp, R: Optional[torch.Tensor] = None):
+    """Predictions (1, s, K_i, 4) per chunk of one whole field, optionally of the field transformed by
+    ``R`` (3, 3) and with the velocity turned back into the original frame."""
+    inputs = [c["inputs"][None] for c in field]
+    if R is not None:
+        inputs = [transform_inputs(x, R[None]) for x in inputs]
+    # One whole field: models with attention see all of its chunks at once.
+    with _autocast(device, amp):
+        preds = predict_field(model, inputs, field[0]["flow_split"][None], field[0]["time"][None])
+    preds = [p.float() for p in preds]
+    if R is not None:
+        preds = [untransform_outputs(p, R[None]) for p in preds]
+    return preds
+
+
+def _update(metrics: FieldMetrics, c: dict, pred: torch.Tensor, device: torch.device) -> None:
+    target = c["targets"][None]
+    if device.type == "mps":  # no float64 on MPS
+        pred, target = pred.cpu(), target.cpu()
+    metrics.update(pred, target, c["case"][None], c["snapshots"][None], sac=c["sac"][None])
+
+
 @torch.no_grad()
 def evaluate(model: torch.nn.Module, dataset: FullField, device: torch.device, *, amp: bool = True,
              num_workers: int = 4) -> FieldMetrics:
     """Predict every chunk of ``dataset`` and accumulate the metrics per field."""
     metrics = FieldMetrics(dataset.case_ids, dataset.normalization.target_scale)
-    loader = DataLoader(dataset, batch_size=None, **{k: v for k, v in _loader_kwargs(num_workers, device).items()
-                                                      if k != "persistent_workers"})
     was_training = model.training
     model.eval()
-    field, key = [], None
-
-    def flush():
-        # One whole field: models with attention see all of its chunks at once.
-        with _autocast(device, amp):
-            preds = predict_field(model, [c["inputs"][None] for c in field], field[0]["flow_split"][None],
-                                  field[0]["time"][None])
-        for c, pred in zip(field, preds):
-            target = c["targets"][None]
-            if device.type == "mps":  # no float64 on MPS
-                pred, target = pred.cpu(), target.cpu()
-            metrics.update(pred.float(), target, c["case"][None], c["snapshots"][None], sac=c["sac"][None])
-
-    # FullField yields the chunks of each (case, snapshot) consecutively.
-    for item in loader:
-        k = (int(item["case"]), tuple(item["snapshots"].tolist()))
-        if field and k != key:
-            flush()
-            field = []
-        field.append(_to(item, device))
-        key = k
-    if field:
-        flush()
+    for field in _fields(dataset, device, num_workers):
+        for c, pred in zip(field, _predict(model, field, device, amp)):
+            _update(metrics, c, pred, device)
     model.train(was_training)
     return metrics
+
+
+EQUIVARIANCE_SUMS = ("dv2", "v2", "dp2", "p2")
+
+
+@torch.no_grad()
+def evaluate_transformed(model: torch.nn.Module, dataset: FullField, device: torch.device, transforms: np.ndarray,
+                         *, amp: bool = True, num_workers: int = 4):
+    """Every field in its original orientation and transformed by each of ``transforms`` (M, 3, 3).
+
+    Returns the metrics of the original predictions, the metrics of each
+    transformed prediction (velocity turned back into the original frame, so
+    the targets are the original ones), and per (transform, case, snapshot)
+    the sums of the equivariance error: dv2 = sum |R^T u(R x) - u(x)|^2,
+    v2 = sum |u(x)|^2, and dp2, p2 the same for the gauge pressure, all of
+    the predictions (m/s, Pa). An equivariant model has dv2 = dp2 = 0.
+    """
+    scale = torch.as_tensor(np.asarray(dataset.normalization.target_scale, dtype=np.float64))
+    original = FieldMetrics(dataset.case_ids, dataset.normalization.target_scale)
+    transformed = [FieldMetrics(dataset.case_ids, dataset.normalization.target_scale) for _ in transforms]
+    sums = {}
+    Rs = torch.as_tensor(np.asarray(transforms), dtype=torch.float32, device=device)
+    was_training = model.training
+    model.eval()
+    for field in _fields(dataset, device, num_workers):
+        base = _predict(model, field, device, amp)
+        for c, pred in zip(field, base):
+            _update(original, c, pred, device)
+        key = (int(field[0]["case"]), int(field[0]["snapshots"][0]))
+        for m, R in enumerate(Rs):
+            acc = np.zeros(len(EQUIVARIANCE_SUMS))
+            for c, pred, ref in zip(field, _predict(model, field, device, amp, R), base):
+                _update(transformed[m], c, pred, device)
+                a, b = pred.cpu().double() * scale, ref.cpu().double() * scale
+                d = a - b
+                acc += [float((d[..., :3] ** 2).sum()), float((b[..., :3] ** 2).sum()),
+                        float((d[..., 3] ** 2).sum()), float((b[..., 3] ** 2).sum())]
+            sums[(m, *key)] = acc
+    model.train(was_training)
+    return original, transformed, sums
 
 
 # --- checkpoints -----------------------------------------------------------------
@@ -289,6 +361,8 @@ def _loop(run_dir: Path, cfg: TrainConfig, *, resume: bool) -> dict:
     norm = Normalization.load(run_dir / "normalization.json")
     root = Path(cfg.data_root)
 
+    if cfg.augment != "none":
+        check_invariant_inputs(norm)
     model = make_model(cfg.model, cfg.model_config(), norm).to(device)
     opt, sched = make_optimizer(model, cfg)
     step, best = 0, {"score": float("inf"), "step": None}
@@ -370,6 +444,8 @@ def _loop(run_dir: Path, cfg: TrainConfig, *, resume: bool) -> dict:
                 t0 = time.perf_counter()
                 b = _to(next(it), device)
                 t_data += time.perf_counter() - t0
+                if cfg.augment != "none":
+                    b = augment_batch(b, cfg, step)
                 with _autocast(device, cfg.amp):
                     pred = model(b["inputs"], b["flow_split"], b["time"])
                 loss = loss_of(pred.float(), b["targets"])
@@ -428,24 +504,24 @@ def _loop(run_dir: Path, cfg: TrainConfig, *, resume: bool) -> dict:
 
 def evaluate_run(run_dir: Path, *, checkpoint: str = "best", part: str = "test", snapshot_stride: int = 1,
                  max_cases: Optional[int] = None, data_root: Optional[str] = None, device: str = "auto",
-                 num_workers: int = 4, chunk: Optional[int] = None) -> dict:
-    """Evaluate a run's checkpoint on full fields of one split part; writes eval_<part>_<checkpoint>.json/.csv."""
+                 num_workers: int = 4, chunk: Optional[int] = None, rotations: int = 0, rotation_seed: int = 0,
+                 reflections: bool = False, max_angle: float = 180.0) -> dict:
+    """Evaluate a run's checkpoint on full fields of one split part; writes eval_<part>_<checkpoint>.json/.csv.
+
+    With ``rotations`` > 0, also evaluates every field transformed by that
+    many random orthogonal matrices (see ``evaluate_transformed``) and writes
+    eval_<part>_<checkpoint>_<transforms>.json/.csv instead.
+    """
+    if rotations > 0:
+        return _evaluate_run_transformed(run_dir, checkpoint=checkpoint, part=part,
+                                         snapshot_stride=snapshot_stride, max_cases=max_cases,
+                                         data_root=data_root, device=device, num_workers=num_workers, chunk=chunk,
+                                         rotations=rotations, rotation_seed=rotation_seed, reflections=reflections,
+                                         max_angle=max_angle)
     run_dir = Path(run_dir)
-    cfg = TrainConfig.load(run_dir / "config.json")
-    split = Split.load(run_dir / "split.json")
-    norm = Normalization.load(run_dir / "normalization.json")
-    dev = resolve_device(device)
-    ckpt = load_checkpoint(run_dir / f"{checkpoint}.pt", dev)
-    model = build_model(ckpt["model_name"], **ckpt["model_config"]).to(dev)
-    model.load_state_dict(ckpt["model"])
-    root = Path(data_root or cfg.data_root)
-    ids = split.ids(part)[:max_cases] if max_cases else None
-    T = ProcessedCase(root / (ids or split.ids(part))[0]).num_snapshots
-    ds = FullField(split, part, root, norm, chunk=chunk or cfg.eval_chunk, cases=ids,
-                   snapshots=list(range(0, T, snapshot_stride)))
+    cfg, ckpt, model, ds, dev = _eval_setup(run_dir, checkpoint, part, snapshot_stride, max_cases, data_root,
+                                            device, chunk)
     t = time.time()
-    log.info("evaluating %s (step %d) on %d %s cases x %d snapshots", checkpoint, ckpt["step"],
-             len(ds.case_ids), part, len(range(0, T, snapshot_stride)))
     metrics = evaluate(model, ds, dev, amp=cfg.amp, num_workers=num_workers)
     summary = metrics.summary(worst=10)
     out = {"checkpoint": checkpoint, "step": int(ckpt["step"]), "part": part, "snapshot_stride": snapshot_stride,
@@ -458,4 +534,111 @@ def evaluate_run(run_dir: Path, *, checkpoint: str = "best", part: str = "test",
              part, checkpoint, summary["score"], summary["velocity_rel_l2"], summary["pressure_centered_rel_l2"],
              summary["sac_velocity_rel_l2"], 100 * summary["sac_point_fraction"],
              100 * summary["sac_velocity_error_share"], stem.with_suffix(".json"))
+    return out
+
+
+def _eval_setup(run_dir: Path, checkpoint: str, part: str, snapshot_stride: int, max_cases: Optional[int],
+                data_root: Optional[str], device: str, chunk: Optional[int]):
+    cfg = TrainConfig.load(run_dir / "config.json")
+    split = Split.load(run_dir / "split.json")
+    norm = Normalization.load(run_dir / "normalization.json")
+    dev = resolve_device(device)
+    ckpt = load_checkpoint(run_dir / f"{checkpoint}.pt", dev)
+    model = build_model(ckpt["model_name"], **ckpt["model_config"]).to(dev)
+    model.load_state_dict(ckpt["model"])
+    root = Path(data_root or cfg.data_root)
+    ids = split.ids(part)[:max_cases] if max_cases else None
+    T = ProcessedCase(root / (ids or split.ids(part))[0]).num_snapshots
+    ds = FullField(split, part, root, norm, chunk=chunk or cfg.eval_chunk, cases=ids,
+                   snapshots=list(range(0, T, snapshot_stride)))
+    log.info("evaluating %s (step %d) on %d %s cases x %d snapshots", checkpoint, ckpt["step"],
+             len(ds.case_ids), part, len(range(0, T, snapshot_stride)))
+    return cfg, ckpt, model, ds, dev
+
+
+def _rotation_angle(R: np.ndarray) -> float:
+    """Angle in degrees of the rotation part of R (R itself, or R with the x mirror undone)."""
+    rot = R if np.linalg.det(R) > 0 else R @ np.diag([-1.0, 1.0, 1.0])
+    return float(np.degrees(np.arccos(np.clip((np.trace(rot) - 1) / 2, -1, 1))))
+
+
+def _equivariance(s: np.ndarray) -> dict:
+    dv2, v2, dp2, p2 = s
+    r = lambda a, b: float(np.sqrt(a / b)) if b > 0 else float("nan")
+    return {"velocity_equivariance": r(dv2, v2), "pressure_equivariance": r(dp2, p2)}
+
+
+def _evaluate_run_transformed(run_dir: Path, *, checkpoint: str, part: str, snapshot_stride: int,
+                              max_cases: Optional[int], data_root: Optional[str], device: str, num_workers: int,
+                              chunk: Optional[int], rotations: int, rotation_seed: int, reflections: bool,
+                              max_angle: float) -> dict:
+    run_dir = Path(run_dir)
+    cfg, ckpt, model, ds, dev = _eval_setup(run_dir, checkpoint, part, snapshot_stride, max_cases, data_root,
+                                            device, chunk)
+    check_invariant_inputs(ds.normalization)
+    transforms = random_orthogonal(np.random.default_rng([rotation_seed, 11]), rotations, reflections=reflections,
+                                   max_angle=max_angle)
+    log.info("and under %d random %s (seed %d, max angle %g degrees)", rotations,
+             "rotations/reflections" if reflections else "rotations", rotation_seed, max_angle)
+    t = time.time()
+    original, transformed, sums = evaluate_transformed(model, ds, dev, transforms, amp=cfg.amp,
+                                                       num_workers=num_workers)
+    base = original.summary(worst=10)
+    per = [m.summary(worst=10) for m in transformed]
+    keys = (*METRICS, *SAC_METRICS)
+    mean_over = lambda k: float(np.nanmean([p[k] for p in per]))
+
+    rows = [{"transform": "none", "det": 1, "angle_deg": 0.0, **r, "velocity_equivariance": 0.0,
+             "pressure_equivariance": 0.0} for r in original.fields()]
+    eq_rows = []
+    for m, (R, metrics) in enumerate(zip(transforms, transformed)):
+        for r in metrics.fields():
+            c = ds.case_ids.index(r["case_id"])
+            eq = _equivariance(sums[(m, c, r["snapshot"])])
+            eq_rows.append({"transform": m, "case_id": r["case_id"], **eq})
+            rows.append({"transform": m, "det": int(round(np.linalg.det(R))), "angle_deg": _rotation_angle(R),
+                         **r, **eq})
+    by_case = {}
+    for r in eq_rows:
+        by_case.setdefault(r["case_id"], []).append(r["velocity_equivariance"])
+    case_eq = sorted(((c, float(np.mean(v))) for c, v in by_case.items()), key=lambda kv: -kv[1])
+    v_eq = np.array([r["velocity_equivariance"] for r in eq_rows])
+    p_eq = np.array([r["pressure_equivariance"] for r in eq_rows])
+    per_transform = []
+    for m, (R, p) in enumerate(zip(transforms, per)):
+        e = [r for r in eq_rows if r["transform"] == m]
+        per_transform.append({
+            "transform": m, "det": int(round(np.linalg.det(R))), "angle_deg": _rotation_angle(R),
+            "matrix": R.tolist(), **{k: p[k] for k in ("velocity_rel_l2", "pressure_centered_rel_l2", "score",
+                                                         "sac_velocity_rel_l2")},
+            "velocity_equivariance": float(np.mean([r["velocity_equivariance"] for r in e])),
+            "pressure_equivariance": float(np.mean([r["pressure_equivariance"] for r in e])),
+        })
+    out = {
+        "checkpoint": checkpoint, "step": int(ckpt["step"]), "part": part, "snapshot_stride": snapshot_stride,
+        "transforms": {"count": rotations, "seed": rotation_seed, "reflections": reflections,
+                       "max_angle": max_angle},
+        "seconds": time.time() - t,
+        "original": base,
+        "transformed_mean": {k: mean_over(k) for k in keys},
+        "equivariance": {"velocity_mean": float(v_eq.mean()), "velocity_median": float(np.median(v_eq)),
+                         "velocity_p90": float(np.percentile(v_eq, 90)), "velocity_max": float(v_eq.max()),
+                         "pressure_mean": float(p_eq.mean()), "pressure_median": float(np.median(p_eq)),
+                         "worst_cases": [{"case_id": c, "velocity_equivariance": v} for c, v in case_eq[:10]]},
+        "per_transform": per_transform,
+        "provenance": provenance(),
+    }
+    tag = f"rot{rotations}" + ("r" if reflections else "") + ("" if max_angle >= 180 else f"_a{max_angle:g}")
+    stem = run_dir / f"eval_{part}_{checkpoint}_{tag}"
+    _write_json(stem.with_suffix(".json"), out)
+    with open(stem.with_suffix(".csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["transform", "det", "angle_deg", "case_id", "snapshot", "num_points",
+                                          *keys, "velocity_equivariance", "pressure_equivariance"])
+        w.writeheader()
+        w.writerows(rows)
+    log.info("%s %s: velocity rel L2 %.4f original, %.4f transformed; sac %.4f -> %.4f; velocity equivariance "
+             "error %.4f (median %.4f), pressure %.4f -> %s", part, checkpoint, base["velocity_rel_l2"],
+             out["transformed_mean"]["velocity_rel_l2"], base["sac_velocity_rel_l2"],
+             out["transformed_mean"]["sac_velocity_rel_l2"], out["equivariance"]["velocity_mean"],
+             out["equivariance"]["velocity_median"], out["equivariance"]["pressure_mean"], stem.with_suffix(".json"))
     return out

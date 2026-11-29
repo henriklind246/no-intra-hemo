@@ -314,6 +314,24 @@ pressure drops). bfloat16 autocast on GPUs.
 OneCycleLR has a fixed length, so a LinearNO run can be resumed but not
 extended.
 
+**Rotation and reflection augmentation** (`--augment rotation` or
+`--augment rotation_reflection`, [src/train/symmetry.py](src/train/symmetry.py)).
+The flow equations do not depend on the orientation: for an orthogonal
+matrix R about the origin, the rotated (or mirrored) geometry has the
+rotated flow, `u'(Rx) = R u(x)`, and the same pressure. The wall and
+geodesic distances, the flow split (the outlets keep their identities) and
+the time stay the same, and so does the origin, where the solver pins the
+pressure. Each training item gets its own random R, applied to its
+coordinates and velocity; coordinates and velocity components each share
+one normalization scale, so R applies to the normalized values directly.
+Rotations are uniform over all orientations by default, or limited to
+`--augment-max-angle` degrees about a random axis; `rotation_reflection`
+also mirrors half the items. The matrices depend only on (seed, step), so a
+resumed run sees the same ones. Validation and `best.pt` stay in the
+original orientation, as for runs without augmentation. Augmentation
+refuses geometry channels it does not know to be scalars: a vector channel
+(a gradient or a normal) would have to rotate too.
+
 **I/O.** Each item reads a whole snapshot slab (~8 MB), however few points it
 keeps, so an epoch (508 cases x 80 snapshots) reads about 325 GB. The log
 line reports `data wait`: when it is high, raise `points` (nearly free) or
@@ -359,6 +377,28 @@ scripts/msi/submit_train.sh evaluate runs/linearno --part val --snapshot-stride 
 
 ```bash
 scripts/msi/submit_train.sh evaluate runs/linearno --part train --max-cases 63 --snapshot-stride 4
+```
+
+**Orientation dependence.** `evaluate --rotations n [--reflections]
+[--max-angle a] [--rotation-seed s]` also predicts every field under n random
+orthogonal matrices (the same n for every field) and turns the predicted
+velocity back into the original frame. It reports:
+
+- `original`: the usual metrics in the original orientation;
+- `transformed_mean`: the same metrics on the transformed fields, averaged
+  over the n matrices (an orientation-independent model scores the same);
+- `equivariance`: per field and matrix, `||R^T u(Rx) - u(x)|| / ||u(x)||` of the
+  predicted velocity, and the same for the predicted gauge pressure; 0 for a
+  model that ignores the orientation. bfloat16 rounding alone gives a small
+  floor;
+- `per_transform`: each matrix with its angle, determinant and metrics.
+
+The results go to `eval_<part>_<checkpoint>_rot<n>[r].json/.csv` (`r` with
+reflections), next to the plain evaluation, which they do not overwrite. A
+field costs n + 1 predictions, so use fewer cases or snapshots:
+
+```bash
+scripts/msi/submit_train.sh evaluate runs/linearno --part val --max-cases 15 --snapshot-stride 10 --rotations 4 --reflections
 ```
 
 **Run directory** `runs/<name>/`: `config.json`, copies of the split and

@@ -46,6 +46,10 @@ class TrainConfig:
     snapshots_per_item: int = 1
     num_workers: int = 8
     max_open_cases: int = 32  # per worker
+    # Random orthogonal transform of every training item (coordinates and velocity; see symmetry.py):
+    # none, rotation, or rotation_reflection. Validation stays in the original orientation.
+    augment: str = "none"
+    augment_max_angle: float = 180.0  # degrees; 180 = uniform over all rotations
     # --- optimization: AdamW, then warmup_cosine or onecycle ---
     steps: int = 50000
     lr: float = 1e-3  # peak learning rate (OneCycleLR's max_lr)
@@ -82,6 +86,10 @@ class TrainConfig:
             raise ValueError(f"scheduler must be warmup_cosine or onecycle, not {self.scheduler!r}")
         if self.model not in ("mlp", "linearno"):
             raise ValueError(f"model must be mlp or linearno, not {self.model!r}")
+        if self.augment not in ("none", "rotation", "rotation_reflection"):
+            raise ValueError(f"augment must be none, rotation or rotation_reflection, not {self.augment!r}")
+        if not 0 < self.augment_max_angle <= 180:
+            raise ValueError("augment_max_angle must be in (0, 180] degrees")
         if not 0 < self.warmup_fraction < 1:
             raise ValueError("warmup_fraction must be in (0, 1)")
         for k in ("points", "batch_size", "snapshots_per_item", "steps", "eval_every", "log_every",

@@ -5,7 +5,9 @@ Commands:
               every TrainConfig field is a flag (``--batch-size 8``, ``--no-amp``)
     resume    continue an interrupted run: ``resume runs/mlp_baseline [--steps N]``
     evaluate  full-field metrics of a run's checkpoint on a split part:
-              ``evaluate runs/mlp_baseline --part test [--checkpoint best]``
+              ``evaluate runs/mlp_baseline --part test [--checkpoint best]``; with
+              ``--rotations n [--reflections]`` also under n random rotations, with
+              the equivariance error
 
 Exit status: 0 when done, 75 when the run was interrupted (SIGTERM, Ctrl-C)
 and can be resumed, 1 on errors.
@@ -49,6 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--device", default="auto")
     s.add_argument("--num-workers", type=int, default=4)
     s.add_argument("--chunk", type=int, help="points per chunk (default: the run's eval_chunk)")
+    s.add_argument("--rotations", type=int, default=0,
+                   help="also predict every field under this many random rotations: accuracy in the rotated "
+                        "frames and the equivariance error (default 0: no)")
+    s.add_argument("--rotation-seed", type=int, default=0, help="seed of the random rotations (default 0)")
+    s.add_argument("--reflections", action="store_true", help="half of the rotations also mirror the geometry")
+    s.add_argument("--max-angle", type=float, default=180.0,
+                   help="largest rotation angle in degrees (default 180: uniform over all rotations)")
     return p
 
 
@@ -68,7 +77,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             trainer.evaluate_run(Path(args.run_dir), checkpoint=args.checkpoint, part=args.part,
                                  snapshot_stride=args.snapshot_stride, max_cases=args.max_cases,
                                  data_root=args.data_root, device=args.device, num_workers=args.num_workers,
-                                 chunk=args.chunk)
+                                 chunk=args.chunk, rotations=args.rotations, rotation_seed=args.rotation_seed,
+                                 reflections=args.reflections, max_angle=args.max_angle)
             return 0
     except (FileExistsError, FileNotFoundError, ValueError) as exc:
         log.error("%s", exc)

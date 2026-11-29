@@ -16,13 +16,15 @@ import numpy as np
 import pytest
 
 from src.data import cli, splits
-from src.data.dataset import EpochSampler, SampledPoints
+from src.data.dataset import EpochSampler, FullField, SampledPoints
 from src.data.normalize import Normalization, normalization_path
 from src.models import PointwiseMLP, TimeConditionedLinearNO, build_model, predict_field
 from src.train import cli as train_cli
 from src.train import trainer
 from src.train.config import TrainConfig
 from src.train.metrics import SAC_METRICS, FieldMetrics, metrics_from_sums
+from src.train.symmetry import (check_invariant_inputs, random_orthogonal, transform_inputs,
+                                transform_targets, untransform_outputs)
 
 from conftest import torch, write_case
 from test_geometry import blood_from_points, tube, tube_volume, write_wall_files
@@ -322,9 +324,9 @@ def test_train_resume_and_evaluate(project):
     assert len(lines) == 1 + 4 and "sac_velocity_rel_l2" in lines[0].split(",")
 
 
-@pytest.mark.parametrize("variant", ["mlp", "linearno"])
+@pytest.mark.parametrize("variant", ["mlp", "linearno", "augmented"])
 def test_interrupted_run_resumes_exactly(project, monkeypatch, variant):
-    extra = LINEARNO if variant == "linearno" else {}
+    extra = {"mlp": {}, "linearno": LINEARNO, "augmented": dict(augment="rotation_reflection")}[variant]
     straight = tiny(project, f"straight_{variant}", **extra)
     assert trainer.train(straight)["step"] == 8
 
@@ -384,3 +386,98 @@ def test_config_flags_override_file(project, tmp_path):
     with pytest.raises(ValueError):
         TrainConfig(loss="l1")
     assert TrainConfig(eval_snapshot_stride=10, eval_snapshot_offset=2).eval_snapshots(80)[:2] == [2, 12]
+
+
+# --- rotation and reflection -----------------------------------------------------
+
+
+@pytest.mark.parametrize("reflections", [False, True])
+@pytest.mark.parametrize("max_angle", [180.0, 25.0])
+def test_random_orthogonal_matrices(reflections, max_angle):
+    q = random_orthogonal(np.random.default_rng(3), 400, reflections=reflections, max_angle=max_angle)
+    assert q.shape == (400, 3, 3)
+    assert np.allclose(q @ q.transpose(0, 2, 1), np.eye(3), atol=1e-12)
+    det = np.round(np.linalg.det(q))
+    assert set(det) == ({-1.0, 1.0} if reflections else {1.0})
+    rot = np.where((det < 0)[:, None, None], q @ np.diag([-1.0, 1.0, 1.0]), q)
+    angle = np.degrees(np.arccos(np.clip((np.trace(rot, axis1=1, axis2=2) - 1) / 2, -1, 1)))
+    assert angle.max() <= max_angle + 1e-9 and angle.max() > 0.8 * max_angle
+    again = random_orthogonal(np.random.default_rng(3), 400, reflections=reflections, max_angle=max_angle)
+    assert np.array_equal(q, again)
+    with pytest.raises(ValueError):
+        random_orthogonal(np.random.default_rng(0), 1, max_angle=0)
+
+
+def test_transforms_rotate_coordinates_and_velocity_only():
+    rng = np.random.default_rng(0)
+    R = torch.tensor(random_orthogonal(rng, 2, reflections=True))
+    x, y = torch.randn(2, 7, 8, dtype=torch.float64), torch.randn(2, 3, 7, 4, dtype=torch.float64)
+    xr, yr = transform_inputs(x, R), transform_targets(y, R)
+    assert torch.allclose(xr[1, :, :3], x[1, :, :3] @ R[1].T)
+    assert torch.equal(xr[..., 3:], x[..., 3:]) and torch.equal(yr[..., 3], y[..., 3])
+    # Lengths and the angle between position and velocity are kept; the round trip is exact.
+    assert torch.allclose(yr[..., :3].norm(dim=-1), y[..., :3].norm(dim=-1))
+    assert torch.allclose((xr[:, None, :, :3] * yr[..., :3]).sum(-1), (x[:, None, :, :3] * y[..., :3]).sum(-1))
+    assert torch.allclose(untransform_outputs(yr, R), y)
+
+
+def test_augment_batch_is_deterministic_per_step(project):
+    cfg = tiny(project, "aug", augment="rotation_reflection")
+    b = {"inputs": torch.randn(4, 9, 8), "targets": torch.randn(4, 1, 9, 4), "time": torch.rand(4, 1)}
+    a1, a2, a3 = trainer.augment_batch(b, cfg, 5), trainer.augment_batch(b, cfg, 5), trainer.augment_batch(b, cfg, 6)
+    assert torch.equal(a1["inputs"], a2["inputs"]) and not torch.equal(a1["inputs"], a3["inputs"])
+    assert torch.equal(a1["time"], b["time"]) and torch.equal(a1["inputs"][..., 3:], b["inputs"][..., 3:])
+    assert torch.allclose(a1["inputs"][..., :3].norm(dim=-1), b["inputs"][..., :3].norm(dim=-1), atol=1e-5)
+    assert not torch.allclose(a1["inputs"][..., :3], b["inputs"][..., :3])
+    with pytest.raises(ValueError, match="augment"):
+        tiny(project, "bad", augment="flip")
+
+
+class _FieldOf(torch.nn.Module):
+    """A stand-in model: velocity = the coordinates (equivariant) or a fixed vector (not); pressure |x|^2."""
+
+    def __init__(self, equivariant: bool):
+        super().__init__()
+        self.equivariant = equivariant
+        self.dummy = torch.nn.Parameter(torch.zeros(()))
+
+    def forward(self, inputs, flow_split, time):
+        x = inputs[..., :3]
+        u = x if self.equivariant else torch.ones_like(x) * torch.tensor([1.0, 0.0, 0.0])
+        out = torch.cat([u, (x**2).sum(-1, keepdim=True)], -1)
+        return out[:, None].expand(-1, time.shape[1], -1, -1) + self.dummy
+
+
+@pytest.mark.parametrize("equivariant", [True, False])
+def test_equivariance_error_of_stand_in_models(project, equivariant):
+    split = splits.Split.load(project["split"])
+    norm = Normalization.load(normalization_path(project["split"]))
+    ds = FullField(split, "test", project["out"], norm, chunk=300, snapshots=[0, 2])
+    R = random_orthogonal(np.random.default_rng(1), 3, reflections=True)
+    original, transformed, sums = trainer.evaluate_transformed(_FieldOf(equivariant), ds, torch.device("cpu"), R,
+                                                               amp=False, num_workers=0)
+    assert len(sums) == 3 * 2 and len(transformed) == 3
+    for (m, c, t), (dv2, v2, dp2, p2) in sums.items():
+        assert dp2 <= 1e-10 * p2  # |x|^2 does not change under rotation
+        assert (dv2 <= 1e-10 * v2) if equivariant else (dv2 > 1e-3 * v2)
+    if equivariant:  # the same predictions, so the same errors, in every frame
+        for m in transformed:
+            for a, b in zip(original.fields(), m.fields()):
+                assert a["velocity_rel_l2"] == pytest.approx(b["velocity_rel_l2"], rel=1e-5)
+
+
+def test_rotated_evaluation_of_a_run(project):
+    cfg = tiny(project, "rot_eval", steps=4, augment="rotation")
+    trainer.train(cfg)
+    out = trainer.evaluate_run(cfg.run_dir, checkpoint="last", part="test", device="cpu", num_workers=0,
+                               snapshot_stride=2, rotations=2, reflections=True)
+    assert out["transforms"]["count"] == 2 and len(out["per_transform"]) == 2
+    assert out["equivariance"]["velocity_mean"] > 0 and np.isfinite(out["transformed_mean"]["velocity_rel_l2"])
+    assert out["original"]["num_fields"] == 2
+    lines = (cfg.run_dir / "eval_test_last_rot2r.csv").read_text().splitlines()
+    assert len(lines) == 1 + 2 * 3 and "velocity_equivariance" in lines[0]
+    assert (cfg.run_dir / "eval_test_last_rot2r.json").is_file()
+    norm = Normalization.load(cfg.run_dir / "normalization.json")
+    norm.geometry_channels = norm.geometry_channels + ["wall_normal_x"]
+    with pytest.raises(ValueError, match="scalar"):
+        check_invariant_inputs(norm)
