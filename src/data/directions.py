@@ -48,6 +48,24 @@ wall) gives its diameter to every point inside it, and every point keeps the
 largest, at least twice its own wall distance. The thinning keeps the work
 near a few times N.
 
+Thinning moves the kept centres up to ``THIN`` times the radius away from
+the ball tangent at a near-wall point's foot, and a ball shifted sideways by
+s leaves a gap of about s^2 / (2 r) at the wall, much deeper than the CFD
+boundary layer. So a point also counts as inside a ball if it is within
+``BALL_MARGIN`` times the radius beyond it and the centre lies on the fluid
+side of the point's own closest wall (its wall normal points towards the
+centre). That reaches the boundary layer, and a point behind a thin wall
+(another vessel) never qualifies: its wall normal points away from the
+centre. Points still in no ball (a few, on the wall or in corners) take the
+largest value of their neighbours that are in one, once.
+
+The ridge test and that fill use the ``DIAMETER_K`` nearest neighbours,
+without any neighbour behind the point's own closest wall
+(``wall_side_edges``): cheap, and never across a thin wall. So the diameter
+needs only the coordinates, the wall distance and the wall normals, and
+``patch_local_diameter`` (``aneug directions --diameter-only``) recomputes it
+in an existing file without redoing the rest.
+
 directional.json is written last and marks the stage complete
 (``DIRECTIONS_VERSION``). ``directions_case`` skips complete cases unless
 told to overwrite; failures are recorded in _failures/directions/.
@@ -92,7 +110,9 @@ SCALAR_CHANNELS = ("local_diameter",)
 ON_WALL = 1e-6   # m; closer than this the direction to the closest wall point is noise: use the wall normal
 THIN = 0.25      # local diameter: centre spacing, as a fraction of the wall distance
 RIDGE_SLOPE = 0.5  # local diameter: a centre candidate's wall distance rises towards no neighbour faster than this
+BALL_MARGIN = 0.1  # local diameter: points this fraction of the radius beyond a ball, on its side of the wall, count
 BALL_BATCH = 2048
+DIAMETER_K = 16  # local diameter: nearest neighbours per point for the ridge test and the fill
 SMOOTH_PASSES = 2  # inlet direction: neighbour averages of the fitted gradient (Dijkstra distances zig-zag)
 
 
@@ -166,13 +186,59 @@ def smooth_on_graph(values: np.ndarray, edges: np.ndarray, passes: int) -> np.nd
     return v
 
 
-def local_diameter(points: np.ndarray, wall_distance: np.ndarray, edges: np.ndarray) -> Tuple[np.ndarray, Dict]:
-    """(N,) diameter of the largest wall-free ball containing each point (see the module docstring)."""
+def wall_side_edges(points: np.ndarray, wall_distance: np.ndarray, wall_normals: np.ndarray,
+                    k: int = DIAMETER_K) -> Tuple[np.ndarray, Dict]:
+    """Edges (E, 2) of the k-nearest-neighbour graph without those that pass behind an end's own wall.
+
+    An edge no longer than the sum of its ends' wall distances is covered by their two wall-free
+    balls and is kept. Any other edge goes if one end lies behind the other's closest wall,
+    (x_b - x_a) . n_a < -d_a with n_a a's wall normal (into the fluid) and d_a its wall distance,
+    i.e. beyond the wall's tangent plane at a's foot point, or if the ends' wall normals point in
+    opposite directions (two walls facing each other: nearly touching vessels, joined sideways).
+    That removes the edges to a vessel on the other side of a thin wall, at the cost of a few dot
+    products instead of the wall-crossing test of ``volume_graph``. A few edges inside the fluid go
+    too (at concave walls), which only removes neighbours.
+    """
     from scipy.spatial import cKDTree
 
     p = np.asarray(points, dtype=np.float64)
     d = np.asarray(wall_distance, dtype=np.float64)
+    wn = np.asarray(wall_normals, dtype=np.float64)
     n = len(p)
+    k = min(k, n - 1)
+    _, nn = cKDTree(p).query(p, k=k + 1)
+    i = np.repeat(np.arange(n), k + 1)
+    j = nn.ravel()
+    keep = i != j
+    i, j = np.minimum(i[keep], j[keep]), np.maximum(i[keep], j[keep])
+    code = np.unique(i.astype(np.int64) * n + j)
+    a, b = code // n, code % n
+    dx = p[b] - p[a]
+    # Edges no longer than the sum of the ends' wall distances are covered by their two wall-free
+    # balls, so they stay in the fluid. Others go if an end lies behind the other's wall, or if the
+    # ends' walls face each other (opposite normals): two vessels nearly touching, joined sideways.
+    safe = (dx * dx).sum(axis=1) <= (d[a] + d[b]) ** 2
+    behind = ((dx * wn[a]).sum(axis=1) < -d[a]) | ((-dx * wn[b]).sum(axis=1) < -d[b])
+    facing = (wn[a] * wn[b]).sum(axis=1) < 0
+    drop = ~safe & (behind | facing)
+    edges = np.stack([a[~drop], b[~drop]], axis=1)
+    return edges, {"k": int(k), "edges": int(len(edges)), "edges_removed_behind_wall": int(drop.sum())}
+
+
+def local_diameter(points: np.ndarray, wall_distance: np.ndarray,
+                   wall_normals: np.ndarray) -> Tuple[np.ndarray, Dict]:
+    """(N,) diameter of the largest wall-free ball containing each point (see the module docstring).
+
+    ``wall_normals`` (N, 3): the unit wall-distance gradients (``wall_normal``), for the neighbour
+    edges (``wall_side_edges``) and the margin test.
+    """
+    from scipy.spatial import cKDTree
+
+    p = np.asarray(points, dtype=np.float64)
+    d = np.asarray(wall_distance, dtype=np.float64)
+    wn = np.asarray(wall_normals, dtype=np.float64)
+    n = len(p)
+    edges, einfo = wall_side_edges(p, d, wn)
     # Off the medial axis the wall distance rises at slope 1 towards the axis; on it, it does not rise in
     # any direction. A point is a candidate centre if it rises towards no neighbour faster than RIDGE_SLOPE.
     a, b = edges[:, 0], edges[:, 1]
@@ -195,18 +261,26 @@ def local_diameter(points: np.ndarray, wall_distance: np.ndarray, edges: np.ndar
     tree = cKDTree(p)
     diam = 2 * d
     in_ball = np.zeros(n, dtype=bool)
-    memberships = 0
+    memberships = margin_only = 0
     for s in range(0, len(centres), BALL_BATCH):
         c = centres[s:s + BALL_BATCH]
-        lists = tree.query_ball_point(p[c], d[c], return_sorted=False)
+        lists = tree.query_ball_point(p[c], (1 + BALL_MARGIN) * d[c], return_sorted=False)
         lens = np.fromiter((len(x) for x in lists), dtype=np.int64, count=len(lists))
-        if lens.sum():
-            idx = np.concatenate([np.asarray(x, dtype=np.int64) for x in lists])
-            np.maximum.at(diam, idx, np.repeat(2 * d[c], lens))
-            in_ball[idx] = True
-        memberships += int(lens.sum())
-    # Points in no ball (on the wall, which a wall-free ball can only touch, or in gaps between thinned
-    # balls) take the largest value of their graph neighbours that are in one. Graph edges stay in the fluid.
+        if not lens.sum():
+            continue
+        idx = np.concatenate([np.asarray(x, dtype=np.int64) for x in lists])
+        cc = np.repeat(c, lens)
+        to_centre = p[cc] - p[idx]
+        inside = (to_centre * to_centre).sum(axis=1) <= d[cc] ** 2
+        # In the margin: only if the centre is on the fluid side of the point's own closest wall.
+        ok = inside | ((wn[idx] * to_centre).sum(axis=1) > 0)
+        idx, cc = idx[ok], cc[ok]
+        np.maximum.at(diam, idx, 2 * d[cc])
+        in_ball[idx] = True
+        memberships += int(len(idx))
+        margin_only += int((~inside[ok]).sum())
+    # Points still in no ball take the largest value of their graph neighbours that are in one, once.
+    # Graph edges stay in the fluid.
     nb = np.full(n, -np.inf)
     sel = in_ball[b]
     np.maximum.at(nb, a[sel], diam[b[sel]])
@@ -214,8 +288,9 @@ def local_diameter(points: np.ndarray, wall_distance: np.ndarray, edges: np.ndar
     np.maximum.at(nb, b[sel], diam[a[sel]])
     fill = ~in_ball & np.isfinite(nb)
     diam[fill] = np.maximum(diam[fill], nb[fill])
-    info = {"medial_candidates": int(len(cand)), "centres": int(len(centres)),
+    info = {"neighbour_edges": einfo, "medial_candidates": int(len(cand)), "centres": int(len(centres)),
             "ball_memberships_per_point": memberships / max(n, 1),
+            "margin_memberships_per_point": margin_only / max(n, 1),
             "points_in_no_ball": int((~in_ball).sum()), "points_from_neighbours": int(fill.sum())}
     return diam, info
 
@@ -260,7 +335,8 @@ def compute_directions(case) -> Dict[str, Any]:
                                  "length_median": float(np.median(mag)),
                                  "length_p05": float(np.percentile(mag, 5)),
                                  "length_p95": float(np.percentile(mag, 95))}
-    diam, dinfo = local_diameter(pts, wall_d, edges)
+    # The wall normals as stored (float32), so ``patch_local_diameter`` on the stored file gives the same.
+    diam, dinfo = local_diameter(pts, wall_d, wn.astype(np.float32))
     checks["local_diameter"] = {**dinfo, "median_m": float(np.median(diam)), "max_m": float(diam.max())}
     n_in, ninfo = inlet_normal(case.geometry, gi, g_in)
     checks["inlet_normal"] = ninfo
@@ -315,6 +391,62 @@ def directions_case(case_dir: Path, *, overwrite: bool = False) -> DirectionsRes
         "checks": res["checks"],
         "provenance": provenance(),
     }
+    tmp = marker.with_name(f".{marker.name}.tmp-{uuid.uuid4().hex[:8]}")
+    with open(tmp, "w") as f:
+        json.dump(meta, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, marker)
+    return DirectionsResult(cid, "computed", time.time() - t0)
+
+
+def patch_local_diameter(case_dir: Path, *, overwrite: bool = False) -> DirectionsResult:
+    """Recompute only the local diameter of a case whose directional features were already written
+    (by an earlier version), keeping the other channels and the inlet normal; marks it current.
+
+    The diameter needs only the coordinates, the wall distance and the stored wall normals, so this
+    skips the fluid graph and the inlet-direction fit, the slow part of the stage. The result is the
+    same as recomputing the case from scratch.
+    """
+    from .processed import ProcessedCase
+
+    case_dir = Path(case_dir)
+    cid = case_dir.name
+    marker = case_dir / layout.DIRECTIONAL_METADATA_FILE
+    path = case_dir / layout.DIRECTIONAL_FEATURES_FILE
+    if not (marker.is_file() and path.is_file()):
+        raise FileNotFoundError(f"{case_dir} has no directional features to patch; run `aneug directions {cid}`")
+    meta = json.loads(marker.read_text())
+    if meta.get("directions_version") == layout.DIRECTIONS_VERSION and not overwrite:
+        return DirectionsResult(cid, "skipped")
+    if meta.get("point_channels") != list(POINT_CHANNELS):
+        raise ValueError(f"{cid}: directional channels {meta.get('point_channels')} are not {list(POINT_CHANNELS)}; "
+                         "recompute the case without --diameter-only")
+    t0 = time.time()
+    case = ProcessedCase(case_dir)
+    feats = np.array(np.load(path), dtype=np.float32)
+    if feats.shape != (case.num_points, len(POINT_CHANNELS)):
+        raise ValueError(f"{cid}: {path.name} has shape {feats.shape}")
+    pts = np.asarray(case.coordinates, dtype=np.float64)
+    wall_d = np.asarray(case.geometry_features[:, case.geometry_channels.index("wall_distance")], dtype=np.float64)
+    diam, dinfo = local_diameter(pts, wall_d, feats[:, 0:3])
+    feats[:, POINT_CHANNELS.index("local_diameter")] = diam.astype(np.float32)
+    if not np.isfinite(feats).all():
+        raise ValueError("non-finite directional features")
+    previous = meta.get("directions_version")
+    marker.unlink()
+    tmp = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex[:8]}")
+    with open(tmp, "wb") as f:
+        np.save(f, feats)
+    os.replace(tmp, path)
+    stats = ChannelStats(len(POINT_CHANNELS))
+    stats.update(feats.astype(np.float64))
+    meta.update({
+        "directions_version": layout.DIRECTIONS_VERSION,
+        "feature_stats": stats.to_dict(POINT_CHANNELS),
+        "local_diameter_patched": {"from_version": previous, "provenance": provenance()},
+    })
+    meta.setdefault("checks", {})["local_diameter"] = {**dinfo, "median_m": float(np.median(diam)),
+                                                       "max_m": float(diam.max())}
     tmp = marker.with_name(f".{marker.name}.tmp-{uuid.uuid4().hex[:8]}")
     with open(tmp, "w") as f:
         json.dump(meta, f, indent=2)

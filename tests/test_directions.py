@@ -176,3 +176,98 @@ def test_training_with_directional_inputs_and_augmentation(project):
     out = trainer.evaluate_run(cfg.run_dir, checkpoint="last", part="test", device="cpu", num_workers=0,
                                snapshot_stride=2, rotations=2)
     assert np.isfinite(out["equivariance"]["velocity_mean"]) and out["original"]["num_fields"] == 2
+
+
+# --- local diameter near the wall ------------------------------------------------
+
+
+def _diameter_setup(pos, faces, pts):
+    from src.data import geometry
+
+    d, f, b = geometry.project_to_surface(pts, pos, faces)
+    _, vn, _ = geometry.fluid_normals(pos, faces, pts, d, f, b)
+    wn, _ = directions.wall_normal(pts, pos, faces, f, b, vn)
+    return d, wn
+
+
+def _boundary_layer(rng, n, depths):
+    """Points at the given depths below the middle of the tube's wall faces (exact wall distances)."""
+    from test_geometry import NT
+
+    j = rng.integers(0, NT, n)
+    th = 2 * np.pi * (j + 0.5) / NT
+    depth = rng.choice(depths, n)
+    rr = R * np.cos(np.pi / NT) - depth
+    z = rng.uniform(0.2 * L, 0.8 * L, n)
+    return np.stack([rr * np.cos(th), rr * np.sin(th), z], -1), depth
+
+
+def test_local_diameter_reaches_the_boundary_layer(monkeypatch):
+    """CFD meshes stack points micrometres from the wall; their local diameter is still the vessel's."""
+    pos, faces, _ = tube()
+    pos = pos[:-1].astype(np.float64)
+    rng = np.random.default_rng(0)
+    bl, depth = _boundary_layer(rng, 1500, [2e-6, 1e-5, 3e-5, 1e-4])
+    pts = np.vstack([tube_volume(0, n=20000).astype(np.float64), bl])
+    is_bl = np.arange(len(pts)) >= len(pts) - len(bl)
+    d, wn = _diameter_setup(pos, faces, pts)
+    assert np.allclose(d[is_bl], depth, rtol=0, atol=1e-8)  # float32 wall vertices
+    diam, info = directions.local_diameter(pts, d, wn)
+    assert np.percentile(diam[is_bl], 1) > 0.93 * 2 * R and diam.max() <= 2 * R
+    assert info["points_in_no_ball"] < 0.005 * len(pts) and info["margin_memberships_per_point"] > 0
+    # Without the margin, the thinned balls miss much of the boundary layer (what the margin is for).
+    monkeypatch.setattr(directions, "BALL_MARGIN", 0.0)
+    _, bare = directions.local_diameter(pts, d, wn)
+    assert bare["points_in_no_ball"] > 10 * max(info["points_in_no_ball"], 1) and bare["points_in_no_ball"] > 0.5 * is_bl.sum()
+
+
+def test_local_diameter_does_not_leak_across_a_thin_wall():
+    """A narrow tube 0.05 mm from a wide one, closer than the wide balls' margin (0.2 mm): its points
+    must keep their own diameter."""
+    pos, faces, _ = tube()
+    pos, faces = pos[:-1].astype(np.float64), faces
+    small = np.array([0.5, 0.5, 1.0])
+    shift = np.array([R + R / 2 + 5e-5, 0, 0])
+    both_pos = np.vstack([pos, pos * small + shift])
+    both_faces = np.vstack([faces, faces + len(pos)])
+    vol = tube_volume(3, n=4000).astype(np.float64)
+    pts = np.vstack([vol, vol * small + shift])
+    narrow = np.arange(len(pts)) >= len(vol)
+    d, wn = _diameter_setup(both_pos, both_faces, pts)
+    diam, info = directions.local_diameter(pts, d, wn)
+    assert diam[narrow].max() <= 2 * (R / 2) * 1.001
+    assert np.median(diam[~narrow]) > 0.9 * 2 * R
+    # The cheap neighbour edges never join the tubes, although plain nearest neighbours would.
+    edges, einfo = directions.wall_side_edges(pts, d, wn)
+    assert (narrow[edges[:, 0]] == narrow[edges[:, 1]]).all() and einfo["edges_removed_behind_wall"] > 0
+    from scipy.spatial import cKDTree
+
+    _, nn = cKDTree(pts).query(pts, k=17)
+    assert (narrow[nn] != narrow[:, None]).any()
+
+
+def test_diameter_only_patch_equals_a_full_recompute(project):
+    """A case from version 1 (stale diameters): --diameter-only fixes it in place, exactly as a full
+    recompute would, and leaves the other channels alone."""
+    case_dir = project["out"] / "stable_1"
+    path, marker = case_dir / layout.DIRECTIONAL_FEATURES_FILE, case_dir / layout.DIRECTIONAL_METADATA_FILE
+    full = np.load(path).copy()
+    meta = json.loads(marker.read_text())
+    stale = full.copy()
+    stale[:, 6] = 1e-5
+    np.save(path, stale)
+    marker.write_text(json.dumps({**meta, "directions_version": 1}))
+    assert not layout.has_directions(case_dir)
+    root = project["root"]
+    assert cli.main(["directions", "--root", str(root), "--diameter-only", "stable_1"]) == 0
+    patched = np.load(path)
+    assert np.array_equal(patched, full)
+    new = json.loads(marker.read_text())
+    assert layout.has_directions(case_dir) and new["local_diameter_patched"]["from_version"] == 1
+    assert new["feature_stats"] == meta["feature_stats"] and new["inlet_normal"] == meta["inlet_normal"]
+    # Current cases are skipped; a case without directional features cannot be patched.
+    before = marker.stat().st_mtime_ns
+    assert cli.main(["directions", "--root", str(root), "--diameter-only", "stable_1"]) == 0
+    assert marker.stat().st_mtime_ns == before
+    with pytest.raises(FileNotFoundError, match="no directional features"):
+        directions.patch_local_diameter(project["tmp"] / "nothing_here")

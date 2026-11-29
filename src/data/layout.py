@@ -86,7 +86,7 @@ GEOMETRY_VERSION = 1
 # Directional stage (``aneug directions``, after the geometry stage).
 DIRECTIONAL_FEATURES_FILE = "directional_features.npy"
 DIRECTIONAL_METADATA_FILE = "directional.json"
-DIRECTIONS_VERSION = 1
+DIRECTIONS_VERSION = 2  # 2: local diameter reaches the boundary layer (patch 1 with --diameter-only)
 
 COORDINATE_FIELDS = ("x_coordinate", "y_coordinate", "z_coordinate")
 COORDINATE_CHANNELS = ("x", "y", "z")

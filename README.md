@@ -159,6 +159,25 @@ local diameter is within 1-2% of the tube's, and the inlet direction is
 within a few degrees of the axis (graph distances through a point cloud
 zig-zag a little). About 5 s and 2 GB per 300k-point case.
 
+Local diameter in the boundary layer: the ball centres are thinned, and a
+ball moved sideways misses points micrometres from the wall, so a point also
+counts as inside a ball within 10% beyond its radius, provided the centre is
+on the fluid side of the point's own nearest wall (which keeps the margin
+from reaching through a thin wall into another vessel; tested with two tubes
+0.05 mm apart). The diameter's neighbour edges are the 16 nearest
+neighbours without those behind a point's own wall or between facing walls,
+so it needs only the coordinates, the wall distance and the wall normals.
+Version 1 of the stage lacked the margin and left 2-4% of the points of real
+cases at twice their wall distance; `directional.json` records
+`directions_version` 2, and version 1 outputs count as missing.
+`aneug directions --diameter-only` recomputes just the diameter in existing
+files (the same result as a full recompute, without the fluid graph and the
+inlet-direction fit):
+
+```bash
+NUM_SHARDS=128 MAX_CONCURRENT=64 scripts/msi/submit_directions.sh "" --diameter-only
+```
+
 The model sees them only with a normalization that includes them
 (`aneug normalization --directional`, below): 10 more inputs, 18 in all.
 The vectors keep scale 1 (dimensionless, so they keep their direction and

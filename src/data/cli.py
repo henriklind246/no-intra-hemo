@@ -205,7 +205,8 @@ def cmd_directions(args) -> int:
     counts = {"computed": 0, "skipped": 0, "failed": 0}
     for i, cid in enumerate(ids, 1):
         try:
-            res = directions.directions_case(out_dir / cid, overwrite=args.overwrite)
+            run = directions.patch_local_diameter if args.diameter_only else directions.directions_case
+            res = run(out_dir / cid, overwrite=args.overwrite)
         except Exception as exc:
             counts["failed"] += 1
             path = directions.record_failure(out_dir, cid, exc)
@@ -368,6 +369,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("directions", parents=[common, select],
                        help="directional features (wall normal, inlet direction and normal, local diameter)")
     s.add_argument("--overwrite", action="store_true", help="recompute cases that already have them")
+    s.add_argument("--diameter-only", action="store_true",
+                   help="recompute only the local diameter in existing directional files (from an earlier "
+                        "version), keeping the other channels: much faster")
     s.add_argument("--fail-fast", action="store_true", help="stop at the first failing case")
     s.set_defaults(func=cmd_directions)
 
