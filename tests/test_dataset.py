@@ -136,10 +136,26 @@ def test_full_field_covers_every_point_once(featured):
         t = int(item["snapshots"][0])
         seen[t].append(item["points"].numpy())
         assert np.allclose(item["targets"][0].numpy(), norm.targets(c.solution[t, item["points"].numpy()]))
+        assert item["sac"].dtype == torch.bool
+        assert (item["sac"].numpy() == c.sac_mask[item["points"].numpy()]).all()
     for t in seen:
         assert (np.concatenate(seen[t]) == np.arange(c.num_points)).all()
     with pytest.raises(ValueError):
         FullField(split, "test", out, norm, snapshots=[c.num_snapshots])
+
+
+def test_sac_mask_is_the_aneurysm_geodesic_seed_region(featured):
+    out, split, _ = featured
+    c = ProcessedCase(out / split.ids("train")[0])
+    sac = c.sac_mask
+    assert sac.shape == (c.num_points,) and sac.dtype == bool
+    assert 0 < sac.sum() < c.num_points
+    g = np.asarray(c.geometry_features)
+    wall, aneurysm = g[:, c.geometry_channels.index("wall_distance")], g[:, c.geometry_channels.index("geodesic_aneurysm")]
+    # The aneurysm geodesic starts at these points with their wall distance (the sac wall is their closest wall).
+    assert np.allclose(aneurysm[sac], wall[sac], rtol=1e-6, atol=1e-12)
+    # Every other point is farther from the sac than from its own closest wall.
+    assert (aneurysm[~sac] >= wall[~sac] * (1 - 1e-6)).all()
 
 
 def test_dataset_rejects_other_geometry_channels(featured):

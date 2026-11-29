@@ -164,7 +164,7 @@ def evaluate(model: torch.nn.Module, dataset: FullField, device: torch.device, *
             target = c["targets"][None]
             if device.type == "mps":  # no float64 on MPS
                 pred, target = pred.cpu(), target.cpu()
-            metrics.update(pred.float(), target, c["case"][None], c["snapshots"][None])
+            metrics.update(pred.float(), target, c["case"][None], c["snapshots"][None], sac=c["sac"][None])
 
     # FullField yields the chunks of each (case, snapshot) consecutively.
     for item in loader:
@@ -348,8 +348,9 @@ def _loop(run_dir: Path, cfg: TrainConfig, *, resume: bool) -> dict:
         eval_seconds[0] = time.time() - t
         record({"step": step, "val": summary, "eval_seconds": eval_seconds[0]})
         log.info("step %d val: score %.4f, velocity rel L2 %.4f, pressure rel L2 %.4f (centered %.4f), "
-                 "%.0f s", step, summary["score"], summary["velocity_rel_l2"], summary["pressure_rel_l2"],
-                 summary["pressure_centered_rel_l2"], time.time() - t)
+                 "sac velocity rel L2 %.4f, %.0f s", step, summary["score"], summary["velocity_rel_l2"],
+                 summary["pressure_rel_l2"], summary["pressure_centered_rel_l2"], summary["sac_velocity_rel_l2"],
+                 time.time() - t)
         if summary["score"] < best["score"]:
             best.update(score=float(summary["score"]), step=step)
             checkpoint("best.pt")
@@ -452,7 +453,9 @@ def evaluate_run(run_dir: Path, *, checkpoint: str = "best", part: str = "test",
     stem = run_dir / f"eval_{part}_{checkpoint}"
     _write_json(stem.with_suffix(".json"), out)
     metrics.write_csv(stem.with_suffix(".csv"))
-    log.info("%s %s: score %.4f, velocity rel L2 %.4f, pressure centered rel L2 %.4f -> %s",
+    log.info("%s %s: score %.4f, velocity rel L2 %.4f, pressure centered rel L2 %.4f, sac velocity rel L2 "
+             "%.4f (sac %.1f%% of the points, %.1f%% of the squared velocity error) -> %s",
              part, checkpoint, summary["score"], summary["velocity_rel_l2"], summary["pressure_centered_rel_l2"],
-             stem.with_suffix(".json"))
+             summary["sac_velocity_rel_l2"], 100 * summary["sac_point_fraction"],
+             100 * summary["sac_velocity_error_share"], stem.with_suffix(".json"))
     return out

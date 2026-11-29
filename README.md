@@ -330,9 +330,36 @@ cases at snapshots 2, 12 (peak inflow), 22, ..., 72. Metrics
 | `pressure_centered_rel_l2` | the same with each field's mean pressure removed |
 | `velocity_mae`, `pressure_mae`, `pressure_centered_rmse` | in m/s and Pa |
 | `score` | mean of the velocity and centered pressure errors; picks `best.pt` |
+| `sac_velocity_rel_l2`, `sac_pressure_centered_rel_l2`, `sac_velocity_mae`, ... | the same over the aneurysm sac's points only, relative to the sac's own flow |
+| `sac_point_fraction` | share of the field's points in the sac |
+| `sac_velocity_error_share` | share of the field's squared velocity error in the sac |
 
 All points weigh the same (the mesh is finer near the wall, so this is not a
 volume average).
+
+**The sac region** (`ProcessedCase.sac_mask`) is every point whose closest wall
+point is on the aneurysm sac (wall node type 1), the same points the
+`geodesic_aneurysm` feature starts from. It needs only the processed files.
+It covers the sac interior and the few parent-vessel points at the neck that
+are closer to the sac wall than to any other wall. Flow in the sac is slower,
+so its relative errors come out larger than the field's; compare
+`sac_velocity_mae` (m/s) with `velocity_mae` too, and `sac_velocity_error_share`
+with `sac_point_fraction` to see whether the error is concentrated in the sac.
+The summary also lists the cases with the largest sac velocity error
+(`worst_sac_cases`).
+
+Training and validation metrics on the same checkpoint tell underfitting
+from poor generalization, in the sac as well as overall. Every 4th snapshot
+includes peak inflow (snapshot 12), and 63 training cases match the size of
+the validation set:
+
+```bash
+scripts/msi/submit_train.sh evaluate runs/linearno --part val --snapshot-stride 4
+```
+
+```bash
+scripts/msi/submit_train.sh evaluate runs/linearno --part train --max-cases 63 --snapshot-stride 4
+```
 
 **Run directory** `runs/<name>/`: `config.json`, copies of the split and
 normalization, `metrics.jsonl`, `train.log`, `last.pt`, `best.pt`,
@@ -464,7 +491,9 @@ and can be overridden from the environment.
     TRAIN_TIME=00:45:00 scripts/msi/submit_train.sh train --config configs/linearno.json --name linearno_smoke --steps 300 --eval-every 150 --eval-max-cases 4 --log-every 20
     ```
 
-    Then the full runs (each its own job), and after each the test evaluation:
+    Then the full runs (each its own job), and after each the test evaluation.
+    Evaluation jobs get their own, smaller request: one A100 on `a100-4` for
+    30 minutes (`EVAL_*` in config.sh; e.g. `EVAL_TIME=01:00:00` for longer):
 
     ```bash
     scripts/msi/submit_train.sh train --config configs/linearno.json

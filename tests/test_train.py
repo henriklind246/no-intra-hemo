@@ -22,7 +22,7 @@ from src.models import PointwiseMLP, TimeConditionedLinearNO, build_model, predi
 from src.train import cli as train_cli
 from src.train import trainer
 from src.train.config import TrainConfig
-from src.train.metrics import FieldMetrics, metrics_from_sums
+from src.train.metrics import SAC_METRICS, FieldMetrics, metrics_from_sums
 
 from conftest import torch, write_case
 from test_geometry import blood_from_points, tube, tube_volume, write_wall_files
@@ -198,7 +198,7 @@ def test_metrics_match_formulas_and_chunking():
                        torch.tensor([[3]]))
     (a,), (b,) = whole.fields(), chunked.fields()
     for k in a:
-        assert a[k] == pytest.approx(b[k], rel=1e-10) if isinstance(a[k], float) else a[k] == b[k]
+        assert a[k] == pytest.approx(b[k], rel=1e-10, nan_ok=True) if isinstance(a[k], float) else a[k] == b[k]
     e, t = (pred - target)[0, 0] * scale, target[0, 0] * scale
     assert a["velocity_rel_l2"] == pytest.approx(np.linalg.norm(e[:, :3]) / np.linalg.norm(t[:, :3]))
     assert a["pressure_rel_l2"] == pytest.approx(np.linalg.norm(e[:, 3]) / np.linalg.norm(t[:, 3]))
@@ -210,6 +210,50 @@ def test_metrics_match_formulas_and_chunking():
     s = whole.summary()
     assert s["num_fields"] == 1 and s["worst_cases"][0]["case_id"] == "c" and 3 in s["per_snapshot"]
     assert np.isnan(metrics_from_sums(np.zeros(10) + np.r_[1, 0, 0, 0, 0, 0, 0, 0, 0, 0])["velocity_rel_l2"])
+    # Without a sac mask the sac metrics are unknown, not zero.
+    assert all(np.isnan(a[k]) for k in SAC_METRICS) and np.isnan(s["sac_velocity_rel_l2"])
+    assert "worst_sac_cases" not in s
+    assert all(np.isnan(v) for v in metrics_from_sums(np.zeros(10)).values())  # an empty region
+
+
+def test_sac_metrics_match_formulas_and_chunking(tmp_path):
+    rng = np.random.default_rng(1)
+    scale = np.array([0.2, 0.2, 0.2, 400.0])
+    target = rng.normal(size=(1, 2, 1000, 4))
+    pred = target + rng.normal(scale=0.1, size=target.shape)
+    sac = rng.random(1000) < 0.2
+    pred[:, :, sac] += rng.normal(scale=0.5, size=(1, 2, sac.sum(), 4))  # worse in the sac
+    args = lambda s: (torch.tensor(pred[:, :, s]), torch.tensor(target[:, :, s]), torch.tensor([0]),
+                      torch.tensor([[3, 7]]))
+    whole = FieldMetrics(["c"], scale)
+    whole.update(*args(slice(None)), sac=torch.tensor(sac[None]))
+    chunked = FieldMetrics(["c"], scale)
+    for s in (slice(0, 350), slice(350, 1000)):
+        chunked.update(*args(s), sac=torch.tensor(sac[None, s]))
+    rows, again = whole.fields(), chunked.fields()
+    assert [r["snapshot"] for r in rows] == [3, 7]
+    for a, b in zip(rows, again):
+        for k in a:
+            assert a[k] == pytest.approx(b[k], rel=1e-10, nan_ok=True) if isinstance(a[k], float) else a[k] == b[k]
+    for j, a in enumerate(rows):
+        e, t = (pred - target)[0, j] * scale, target[0, j] * scale
+        es, ts = e[sac], t[sac]
+        assert a["sac_velocity_rel_l2"] == pytest.approx(np.linalg.norm(es[:, :3]) / np.linalg.norm(ts[:, :3]))
+        assert a["sac_velocity_mae"] == pytest.approx(np.linalg.norm(es[:, :3], axis=1).mean())
+        ec, tc = es[:, 3] - es[:, 3].mean(), ts[:, 3] - ts[:, 3].mean()
+        assert a["sac_pressure_centered_rel_l2"] == pytest.approx(np.linalg.norm(ec) / np.linalg.norm(tc))
+        assert a["sac_point_fraction"] == pytest.approx(sac.mean())
+        assert a["sac_velocity_error_share"] == pytest.approx((es[:, :3] ** 2).sum() / (e[:, :3] ** 2).sum())
+        assert a["sac_velocity_rel_l2"] > a["velocity_rel_l2"]
+        # The whole-field metrics do not change with the mask.
+        assert a["velocity_rel_l2"] == pytest.approx(np.linalg.norm(e[:, :3]) / np.linalg.norm(t[:, :3]))
+    s = whole.summary()
+    assert s["sac_velocity_rel_l2"] == pytest.approx(np.mean([r["sac_velocity_rel_l2"] for r in rows]))
+    assert s["worst_sac_cases"][0]["case_id"] == "c" and "sac_velocity_rel_l2" in s["per_snapshot"][7]
+    path = tmp_path / "f.csv"
+    whole.write_csv(path)
+    header = path.read_text().splitlines()[0].split(",")
+    assert header[-len(SAC_METRICS):] == list(SAC_METRICS)
 
 
 # --- sampler -------------------------------------------------------------------
@@ -267,10 +311,15 @@ def test_train_resume_and_evaluate(project):
     res = trainer.resume(run, steps=10)
     assert res["step"] == 10 and TrainConfig.load(run / "config.json").steps == 10
 
+    assert all(np.isfinite(r["val"]["sac_velocity_rel_l2"]) for r in evals)
+
     out = trainer.evaluate_run(run, part="test", device="cpu", num_workers=0)
     assert out["num_fields"] == 4 and out["num_cases"] == 1 and out["step"] in (3, 6, 10)
+    assert 0 < out["sac_point_fraction"] < 1 and np.isfinite(out["sac_velocity_rel_l2"])
+    assert out["worst_sac_cases"][0]["case_id"] == splits.Split.load(project["split"]).ids("test")[0]
     assert (run / "eval_test_best.json").is_file()
-    assert len((run / "eval_test_best.csv").read_text().splitlines()) == 1 + 4
+    lines = (run / "eval_test_best.csv").read_text().splitlines()
+    assert len(lines) == 1 + 4 and "sac_velocity_rel_l2" in lines[0].split(",")
 
 
 @pytest.mark.parametrize("variant", ["mlp", "linearno"])

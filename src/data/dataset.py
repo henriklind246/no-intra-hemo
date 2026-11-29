@@ -33,6 +33,9 @@ Both return, for K points and s snapshots:
     snapshots   (s,)      snapshot indices
     points      (K,)      point indices within the case
 
+``FullField`` items also hold ``sac`` (K,) bool, the points whose closest wall
+is the aneurysm sac (``ProcessedCase.sac_mask``), for the sac-region metrics.
+
 ``Normalization.physical`` converts predictions back to m/s and Pa.
 """
 
@@ -185,7 +188,10 @@ class FullField(_CaseDataset):
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         i, t, s = self._index[index]
-        return self._item(i, np.array([t]), slice(s, min(s + self.chunk, self.cases[i].num_points)))
+        pts = slice(s, min(s + self.chunk, self.cases[i].num_points))
+        item = self._item(i, np.array([t]), pts)
+        item["sac"] = self._case(i).sac_mask[pts]
+        return item
 
 
 class EpochSampler:

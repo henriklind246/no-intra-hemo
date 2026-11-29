@@ -8,7 +8,8 @@ refuses directories that are not complete cases of the current format.
 After ``aneug features`` it also gives ``geometry_features`` (N, 5) memory-mapped,
 ``geometry`` (geometry.json), ``wall_mesh()`` and ``wall_to_volume()``, which
 carries any per-wall-node field (normals, Laplacian eigenvectors, wall shear)
-to the volume points through the stored closest-point projection.
+to the volume points through the stored closest-point projection, and
+``sac_mask``, the points whose closest wall is the aneurysm sac.
 
 ``list_cases`` lists the complete cases in a directory.
 ``pooled_solution_stats`` combines the per-case statistics saved at
@@ -125,6 +126,19 @@ class ProcessedCase:
         if points is not None:
             face, bary = face[points], bary[points]
         return interpolate(values, self.wall_mesh()["faces"], face, bary)
+
+    @cached_property
+    def sac_mask(self) -> np.ndarray:
+        """(N,) bool: the points whose closest wall point is on the aneurysm sac (wall node type 1).
+
+        The same rule picks the seeds of the ``geodesic_aneurysm`` feature.
+        The region is the sac interior plus the few parent-vessel points at the
+        neck that are closer to the sac wall than to any other wall.
+        """
+        from .geometry import GEODESIC_SOURCES
+
+        sac = self.wall_mesh()["node_type"] == GEODESIC_SOURCES["geodesic_aneurysm"]
+        return self.wall_to_volume(sac.astype(np.float64)) >= 0.5
 
     def snapshot(self, t: int, points: Optional[np.ndarray] = None) -> np.ndarray:
         y = self.solution[t] if points is None else self.solution[t, points]

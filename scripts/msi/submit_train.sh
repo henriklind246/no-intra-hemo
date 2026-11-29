@@ -4,9 +4,11 @@
 #   scripts/msi/submit_train.sh train --config configs/mlp_baseline.json
 #   scripts/msi/submit_train.sh resume runs/mlp_baseline
 #   scripts/msi/submit_train.sh evaluate runs/mlp_baseline --part test
-# Resources come from config.sh (TRAIN_PARTITION, TRAIN_GRES, TRAIN_TIME,
-# TRAIN_MEM, TRAIN_CPUS) and can be overridden from the environment, e.g.
+# Resources come from config.sh and can be overridden from the environment:
+# train and resume use TRAIN_PARTITION, TRAIN_GRES, TRAIN_TIME, TRAIN_MEM,
+# TRAIN_CPUS (one H100, 24 h); evaluate uses the EVAL_* ones (one A100, 30 min), e.g.
 #   TRAIN_TIME=02:00:00 scripts/msi/submit_train.sh train ...
+#   EVAL_TIME=01:00:00 scripts/msi/submit_train.sh evaluate runs/linearno --part val
 # Runs are written to runs/<name>/ in this checkout; logs to logs/slurm/.
 set -euo pipefail
 
@@ -16,14 +18,19 @@ if [[ $# -eq 0 ]]; then
     echo "usage: $0 train|resume|evaluate [args...]" >&2
     exit 2
 fi
+if [[ "$1" == "evaluate" ]]; then
+    PARTITION=$EVAL_PARTITION GRES=$EVAL_GRES TIME=$EVAL_TIME MEM=$EVAL_MEM CPUS=$EVAL_CPUS
+else
+    PARTITION=$TRAIN_PARTITION GRES=$TRAIN_GRES TIME=$TRAIN_TIME MEM=$TRAIN_MEM CPUS=$TRAIN_CPUS
+fi
 mkdir -p "$REPO_DIR/logs/slurm"
 sbatch \
     --account="$SLURM_ACCOUNT" \
-    --partition="$TRAIN_PARTITION" \
-    --gres="$TRAIN_GRES" \
-    --time="$TRAIN_TIME" \
-    --mem="$TRAIN_MEM" \
-    --cpus-per-task="$TRAIN_CPUS" \
+    --partition="$PARTITION" \
+    --gres="$GRES" \
+    --time="$TIME" \
+    --mem="$MEM" \
+    --cpus-per-task="$CPUS" \
     --job-name="aneug-$1" \
     --output="$REPO_DIR/logs/slurm/%x-%j.out" \
     --export=ALL,REPO_DIR="$REPO_DIR" \
