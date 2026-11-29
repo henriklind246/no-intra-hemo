@@ -6,7 +6,8 @@
 #   scripts/msi/submit_train.sh evaluate runs/mlp_baseline --part test
 # Resources come from config.sh and can be overridden from the environment:
 # train and resume use TRAIN_PARTITION, TRAIN_GRES, TRAIN_TIME, TRAIN_MEM,
-# TRAIN_CPUS (one H100, 24 h); evaluate uses the EVAL_* ones (one A100, 30 min), e.g.
+# TRAIN_CPUS (one H100, 7 h); evaluate uses the EVAL_* ones (one A100, 30 min).
+# Every job emails MAIL_USER when it starts, ends or fails (MAIL_TYPE). E.g.
 #   TRAIN_TIME=02:00:00 scripts/msi/submit_train.sh train ...
 #   EVAL_TIME=01:00:00 scripts/msi/submit_train.sh evaluate runs/linearno --part val
 # Runs are written to runs/<name>/ in this checkout; logs to logs/slurm/.
@@ -31,6 +32,8 @@ sbatch \
     --time="$TIME" \
     --mem="$MEM" \
     --cpus-per-task="$CPUS" \
+    --mail-user="$MAIL_USER" \
+    --mail-type="$MAIL_TYPE" \
     --job-name="aneug-$1" \
     --output="$REPO_DIR/logs/slurm/%x-%j.out" \
     --export=ALL,REPO_DIR="$REPO_DIR" \

@@ -515,9 +515,13 @@ and can be overridden from the environment.
 
     Commit `splits/default.normalization.json`.
 
-11. Train on a GPU. Jobs get one H100 on `msigpu` by default
-    (`TRAIN_PARTITION`, `TRAIN_GRES` in
-    [scripts/msi/config.sh](scripts/msi/config.sh)); check its time limit:
+11. Train on a GPU. Jobs get one H100 on `msigpu` for 7 hours by default
+    (`TRAIN_PARTITION`, `TRAIN_GRES`, `TRAIN_TIME` in
+    [scripts/msi/config.sh](scripts/msi/config.sh)); a run that needs longer
+    saves `last.pt` at the limit and continues with `resume`. Every job
+    emails `MAIL_USER` (default `$USER@umn.edu`) when it starts, ends or
+    fails (`MAIL_TYPE`, `NONE` for no emails). Check the partition's time
+    limit:
 
     ```bash
     sinfo -p msigpu -o "%P %G %l"

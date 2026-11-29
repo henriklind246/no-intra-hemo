@@ -30,7 +30,7 @@
 # (an A100 instead: TRAIN_PARTITION=a100-4 TRAIN_GRES=gpu:a100:1).
 : "${TRAIN_PARTITION:=msigpu}"
 : "${TRAIN_GRES:=gpu:h100:1}"
-: "${TRAIN_TIME:=24:00:00}"
+: "${TRAIN_TIME:=07:00:00}"  # a longer run saves last.pt at the limit; continue it with `resume`
 : "${TRAIN_MEM:=64G}"
 : "${TRAIN_CPUS:=12}"        # DataLoader workers (num_workers, default 8) + main process
 
@@ -42,7 +42,13 @@
 : "${EVAL_MEM:=32G}"
 : "${EVAL_CPUS:=6}"          # evaluate's DataLoader workers (--num-workers, default 4) + main process
 
-export ANEUG_ROOT CONDA_ENV CONDA_MODULE SLURM_ACCOUNT SLURM_PARTITION \
+# Slurm email for every submit_train.sh job (train, resume, evaluate): when it
+# starts, ends, or fails. MSI user names are UMN internet IDs; MAIL_TYPE=NONE
+# turns the emails off.
+: "${MAIL_USER:=$USER@umn.edu}"
+: "${MAIL_TYPE:=BEGIN,END,FAIL}"
+
+export ANEUG_ROOT CONDA_ENV CONDA_MODULE SLURM_ACCOUNT SLURM_PARTITION MAIL_USER MAIL_TYPE \
        NUM_SHARDS MAX_CONCURRENT TASK_TIME TASK_MEM TASK_CPUS \
        TRAIN_PARTITION TRAIN_GRES TRAIN_TIME TRAIN_MEM TRAIN_CPUS \
        EVAL_PARTITION EVAL_GRES EVAL_TIME EVAL_MEM EVAL_CPUS
