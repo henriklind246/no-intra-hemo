@@ -1,0 +1,121 @@
+{
+  "normalization_version": 2,
+  "input_channels": [
+    "x",
+    "y",
+    "z",
+    "wall_distance",
+    "geodesic_inlet",
+    "geodesic_outlet3",
+    "geodesic_outlet4",
+    "geodesic_aneurysm",
+    "wall_normal_x",
+    "wall_normal_y",
+    "wall_normal_z",
+    "inlet_direction_x",
+    "inlet_direction_y",
+    "inlet_direction_z",
+    "inlet_normal_x",
+    "inlet_normal_y",
+    "inlet_normal_z",
+    "local_diameter"
+  ],
+  "target_channels": [
+    "u",
+    "v",
+    "w",
+    "gauge_pressure"
+  ],
+  "coordinate_scale": 0.02944142185151577,
+  "geometry_channels": [
+    "wall_distance",
+    "geodesic_inlet",
+    "geodesic_outlet3",
+    "geodesic_outlet4",
+    "geodesic_aneurysm"
+  ],
+  "geometry_scale": [
+    0.0005241953719109597,
+    0.019423751899749944,
+    0.021360997102221255,
+    0.02219822313708859,
+    0.004807696501967873
+  ],
+  "velocity_scale": 0.23435576893978505,
+  "pressure_scale": 406.02794647029543,
+  "flow_split_mean": [
+    0.6078498937248245,
+    0.3921501067445034
+  ],
+  "flow_split_std": [
+    0.0756868905565609,
+    0.07568689129244838
+  ],
+  "pressure_reference": 101325.0,
+  "flow_split_swapped": [
+    "stable_145",
+    "stable_154",
+    "stable_155",
+    "stable_174",
+    "stable_210",
+    "stable_263",
+    "stable_4132",
+    "stable_4144",
+    "stable_4167",
+    "stable_4175",
+    "stable_4203",
+    "stable_4279",
+    "stable_4334",
+    "stable_4427"
+  ],
+  "flow_split_unreliable": [
+    "stable_109",
+    "stable_184",
+    "stable_200",
+    "stable_4211",
+    "stable_4265",
+    "stable_4339",
+    "stable_4432",
+    "stable_4464"
+  ],
+  "directional_channels": [
+    "wall_normal_x",
+    "wall_normal_y",
+    "wall_normal_z",
+    "inlet_direction_x",
+    "inlet_direction_y",
+    "inlet_direction_z",
+    "inlet_normal_x",
+    "inlet_normal_y",
+    "inlet_normal_z",
+    "local_diameter"
+  ],
+  "directional_scale": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.0028607254699075852
+  ],
+  "source": {
+    "split": "default",
+    "eligible_sha256": "9d429278345f0995ea8db4c6bd6a85c20cd53b5cb6bf7d39be209bd136b87a74",
+    "num_train_cases": 508,
+    "outlets_rule": "swap if measured and file fractions lie on opposite sides of 0.5, each >= 0.05 away; unreliable if the error exceeds 0.1 in both orders"
+  },
+  "provenance": {
+    "package_version": "0.1.0",
+    "git_commit": "e4da3a766d71ee59ce3783a93288f52597698fd3",
+    "git_dirty": false,
+    "created_utc": "2026-11-29T22:53:08+00:00",
+    "host": "ahl03",
+    "python": "3.11.15",
+    "numpy": "2.2.6",
+    "torch": "2.7.0+cu126"
+  }
+}
