@@ -100,7 +100,7 @@
     1.0,
     1.0,
     1.0,
-    0.0028607254699075852
+    0.0029737377553158946
   ],
   "source": {
     "split": "default",
@@ -110,10 +110,10 @@
   },
   "provenance": {
     "package_version": "0.1.0",
-    "git_commit": "e4da3a766d71ee59ce3783a93288f52597698fd3",
+    "git_commit": "a22b24d726e8df19169e94095507df145b7be0db",
     "git_dirty": false,
-    "created_utc": "2026-11-29T22:53:08+00:00",
-    "host": "ahl03",
+    "created_utc": "2026-11-29T23:11:53+00:00",
+    "host": "ahl04",
     "python": "3.11.15",
     "numpy": "2.2.6",
     "torch": "2.7.0+cu126"
