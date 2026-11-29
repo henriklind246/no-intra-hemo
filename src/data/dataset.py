@@ -25,7 +25,8 @@ use ``DataLoader(dataset, batch_size=None)``, or put the chunks back together
 per (case, snapshot) with the ``case``, ``snapshots`` and ``points`` keys.
 
 Both return, for K points and s snapshots:
-    inputs      (K, 8)    x, y, z and the 5 geometry features, normalized
+    inputs      (K, 8)    x, y, z and the 5 geometry features, normalized, then the
+                          normalization's directional channels if it has any (K, 8 + D)
     flow_split  (S,)      the case's flow split in outlet order (type 3, type 4), normalized
     time        (s,)      prediction time as a phase of the cycle in [0, 1)
     targets     (s, K, 4) u, v, w, gauge pressure, normalized
@@ -86,6 +87,8 @@ class _CaseDataset:
             if c.geometry_channels != normalization.geometry_channels:
                 raise ValueError(f"{c.case_id}: geometry channels {c.geometry_channels} differ from the "
                                  f"normalization's {normalization.geometry_channels}")
+            if normalization.directional_channels and not c.has_directions:
+                raise FileNotFoundError(f"{cid}: no directional features; run `aneug directions`")
             fs = normalization.case_flow_split(c)  # outlet order
             if fs is None:
                 raise ValueError(f"{c.case_id}: no flow split")
@@ -111,11 +114,12 @@ class _CaseDataset:
     def _item(self, i: int, snapshots: np.ndarray, points: np.ndarray) -> Dict[str, np.ndarray]:
         c, info, norm = self._case(i), self.cases[i], self.normalization
         x, g = c.coordinates[points], c.geometry_features[points]
+        d = c.directional_inputs(norm.directional_channels, points) if norm.directional_channels else None
         y = np.stack([c.solution[t, points] for t in snapshots])
         if isinstance(points, slice):
             points = np.arange(points.start, points.stop)
         return {
-            "inputs": norm.point_inputs(x, g),
+            "inputs": norm.point_inputs(x, g, d),
             "flow_split": info.flow_split,
             "time": norm.phase(snapshots, info.num_snapshots),
             "targets": norm.targets(y),

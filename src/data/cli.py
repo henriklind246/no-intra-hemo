@@ -16,6 +16,11 @@ Commands:
              aneurysm) for processed
              cases, check the wall files, and keep copies of them; --all
              means every processed case. Failures go to _failures/features/
+    directions
+             compute directional_features.npy (wall normal, inlet direction,
+             local diameter) and the inlet normal from the processed files of
+             cases with geometry features (no raw files needed); --all means
+             every such case. Failures go to _failures/directions/
     index    write index.csv and report complete, failed, incomplete and
              not-yet-processed cases
     split    split the processed cases into train/val/test by geometry
@@ -24,7 +29,9 @@ Commands:
     normalization
              write the operator's normalization constants for a split
              (from its training cases) to splits/<name>.normalization.json,
-             with the cases whose flow split `aneug outlets` found reversed
+             with the cases whose flow split `aneug outlets` found reversed;
+             --directional adds the directional features to the inputs
+             (splits/<name>.directional.normalization.json)
     outlets  measure the flow through each outlet cap and report which
              flowsplit_ratio.txt value belongs to which outlet node type
 
@@ -48,7 +55,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import convert, geometry, layout, manifest, normalize, outlets, processed, raw, splits
+from . import convert, directions, geometry, layout, manifest, normalize, outlets, processed, raw, splits
 
 log = logging.getLogger("aneug")
 
@@ -188,6 +195,32 @@ def cmd_features(args) -> int:
     return 1 if counts["failed"] else 0
 
 
+def cmd_directions(args) -> int:
+    raw_dir, out_dir = _paths(args)
+    if args.all and not args.cases_file:
+        args.cases = [c for c in processed.list_cases(out_dir) if layout.has_geometry(out_dir / c)]
+        args.all = False
+    ids = _select_cases(args, raw_dir)
+    log.info("directional features for %d case(s) in %s", len(ids), out_dir)
+    counts = {"computed": 0, "skipped": 0, "failed": 0}
+    for i, cid in enumerate(ids, 1):
+        try:
+            res = directions.directions_case(out_dir / cid, overwrite=args.overwrite)
+        except Exception as exc:
+            counts["failed"] += 1
+            path = directions.record_failure(out_dir, cid, exc)
+            log.error("[%d/%d] %s FAILED: %s: %s (details: %s)", i, len(ids), cid, type(exc).__name__, exc, path)
+            if args.fail_fast:
+                break
+            continue
+        directions.clear_failure(out_dir, cid)
+        counts[res.status] += 1
+        log.info("[%d/%d] %s %s%s", i, len(ids), cid, res.status,
+                 f" in {res.seconds:.1f}s" if res.status == "computed" else "")
+    log.info("done: %s", counts)
+    return 1 if counts["failed"] else 0
+
+
 def cmd_index(args) -> int:
     raw_dir, out_dir = _paths(args)
     raw_ids = [d.name for d in raw.raw_case_dirs(raw_dir)] if raw_dir.is_dir() else None
@@ -229,7 +262,9 @@ def cmd_normalization(args) -> int:
     _, out_dir = _paths(args)
     split_file = Path(args.split)
     split = splits.Split.load(split_file)
-    path = Path(args.output) if args.output else normalize.normalization_path(split_file)
+    groups = [g for g in args.directional.split(",") if g] if args.directional else []
+    path = (Path(args.output) if args.output else
+            normalize.normalization_path(split_file, directional=bool(groups)))
     if path.exists() and not args.overwrite:
         log.error("%s exists (use --overwrite)", path)
         return 1
@@ -245,7 +280,7 @@ def cmd_normalization(args) -> int:
                  len(order["swapped"]), len(order["unreliable"]), report)
     try:
         norm = normalize.Normalization.from_split(
-            split, out_dir, swapped=order["swapped"], unreliable=order["unreliable"],
+            split, out_dir, swapped=order["swapped"], unreliable=order["unreliable"], directional=groups,
             source={"outlets_rule": order.get("rule")} if order.get("rule") else None)
     except (FileNotFoundError, ValueError) as exc:
         log.error("%s", exc)
@@ -255,7 +290,7 @@ def cmd_normalization(args) -> int:
     _print_json({"normalization": str(path), **{k: doc[k] for k in (
         "coordinate_scale", "geometry_channels", "geometry_scale", "velocity_scale", "pressure_reference",
         "pressure_scale", "flow_split_mean", "flow_split_std", "flow_split_swapped",
-        "flow_split_unreliable")}})
+        "flow_split_unreliable", "directional_channels", "directional_scale")}})
     return 0
 
 
@@ -330,6 +365,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fail-fast", action="store_true", help="stop at the first failing case")
     s.set_defaults(func=cmd_features)
 
+    s = sub.add_parser("directions", parents=[common, select],
+                       help="directional features (wall normal, inlet direction and normal, local diameter)")
+    s.add_argument("--overwrite", action="store_true", help="recompute cases that already have them")
+    s.add_argument("--fail-fast", action="store_true", help="stop at the first failing case")
+    s.set_defaults(func=cmd_directions)
+
     s = sub.add_parser("split", parents=[common], help="train/val/test split by geometry")
     s.add_argument("--name", default="default", help="split name (file splits/<name>.json)")
     s.add_argument("--val", type=float, default=0.1, help="validation fraction (default 0.1)")
@@ -351,6 +392,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--outlets", help="`aneug outlets` report (default: <out-dir>/outlets.csv)")
     s.add_argument("--ignore-outlets", action="store_true",
                    help="use flowsplit_ratio.txt order for every case")
+    s.add_argument("--directional", nargs="?", const="all", default="",
+                   help="also give the model the directional features (`aneug directions`): 'all', or a comma "
+                        "list of wall_normal, inlet_direction, inlet_normal, local_diameter. Default output: "
+                        "<name>.directional.normalization.json, next to the plain one")
     s.set_defaults(func=cmd_normalization)
 
     s = sub.add_parser("outlets", parents=[common],

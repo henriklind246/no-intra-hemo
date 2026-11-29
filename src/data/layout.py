@@ -20,6 +20,11 @@ Geometry stage (written by ``aneug features`` into the same case directory)::
            wall/                  wall_mesh.npz and copies of the raw wall files
            geometry.json          written last; marks the stage complete
 
+Directional stage (``aneug directions``, from the processed files only)::
+
+    <case>/directional_features.npy  (N, 7)  float32  wall normal, inlet direction, local diameter
+           directional.json          inlet normal, statistics; written last
+
 Every other module takes its names from here so they are defined once: the
 raw and processed file names, the coordinate and solution field names (and
 so the channel order of solution.npy), ``FORMAT_VERSION`` (stored in each
@@ -78,6 +83,11 @@ GEOMETRY_METADATA_FILE = "geometry.json"
 # Bump when the geometry features or their files change incompatibly.
 GEOMETRY_VERSION = 1
 
+# Directional stage (``aneug directions``, after the geometry stage).
+DIRECTIONAL_FEATURES_FILE = "directional_features.npy"
+DIRECTIONAL_METADATA_FILE = "directional.json"
+DIRECTIONS_VERSION = 1
+
 COORDINATE_FIELDS = ("x_coordinate", "y_coordinate", "z_coordinate")
 COORDINATE_CHANNELS = ("x", "y", "z")
 SOLUTION_FIELDS = ("x_velocity", "y_velocity", "z_velocity", "absolute_pressure")
@@ -121,5 +131,14 @@ def has_geometry(case_dir: Path) -> bool:
     try:
         with open(case_dir / GEOMETRY_METADATA_FILE) as f:
             return json.load(f).get("geometry_version") == GEOMETRY_VERSION
+    except (OSError, ValueError):
+        return False
+
+
+def has_directions(case_dir: Path) -> bool:
+    """True if ``aneug directions`` finished for ``case_dir`` with the current version."""
+    try:
+        with open(case_dir / DIRECTIONAL_METADATA_FILE) as f:
+            return json.load(f).get("directions_version") == DIRECTIONS_VERSION
     except (OSError, ValueError):
         return False

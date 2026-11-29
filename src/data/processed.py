@@ -127,6 +127,42 @@ class ProcessedCase:
             face, bary = face[points], bary[points]
         return interpolate(values, self.wall_mesh()["faces"], face, bary)
 
+    @property
+    def has_directions(self) -> bool:
+        return layout.has_directions(self.path)
+
+    @cached_property
+    def directional(self) -> dict:
+        """directional.json: channels, the inlet normal, statistics, checks."""
+        if not self.has_directions:
+            raise FileNotFoundError(f"{self.path}: no directional features; run `aneug directions {self.case_id}`")
+        with open(self.path / layout.DIRECTIONAL_METADATA_FILE) as f:
+            return json.load(f)
+
+    @cached_property
+    def directional_features(self) -> np.ndarray:
+        """(N, 7) float32, channels ``directional['point_channels']``, memory-mapped."""
+        self.directional
+        return np.load(self.path / layout.DIRECTIONAL_FEATURES_FILE, mmap_mode="r")
+
+    def directional_inputs(self, channels: Sequence[str], points=None) -> np.ndarray:
+        """(K, len(channels)) float32: the named per-point channels, and the per-case inlet normal
+        (``inlet_normal_x/y/z``) repeated for every point. ``points``: indices or a slice (default all)."""
+        meta = self.directional
+        point_ch = meta["point_channels"]
+        rows = self.directional_features if points is None else self.directional_features[points]
+        k = len(rows)
+        cols = []
+        for c in channels:
+            if c in point_ch:
+                cols.append(np.asarray(rows[:, point_ch.index(c)], dtype=np.float32))
+            elif c in meta["case_channels"]:
+                v = meta["inlet_normal"][meta["case_channels"].index(c)]
+                cols.append(np.full(k, v, dtype=np.float32))
+            else:
+                raise KeyError(f"{self.case_id}: no directional channel {c!r}")
+        return np.stack(cols, axis=1) if cols else np.zeros((k, 0), dtype=np.float32)
+
     @cached_property
     def sac_mask(self) -> np.ndarray:
         """(N,) bool: the points whose closest wall point is on the aneurysm sac (wall node type 1).

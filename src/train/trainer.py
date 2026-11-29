@@ -57,8 +57,7 @@ from ..data.splits import Split
 from ..models import build_model, predict_field
 from .config import TrainConfig
 from .metrics import SAC_METRICS, METRICS, FieldMetrics
-from .symmetry import (check_invariant_inputs, random_orthogonal, transform_inputs, transform_targets,
-                       untransform_outputs)
+from .symmetry import input_vectors, random_orthogonal, transform_inputs, transform_targets, untransform_outputs
 
 log = logging.getLogger("aneug.train")
 
@@ -130,8 +129,9 @@ def make_model(name: str, model_config: dict, norm: Normalization) -> torch.nn.M
                        **model_config)
 
 
-def augment_batch(b: dict, cfg: TrainConfig, step: int) -> dict:
-    """Rotate (and maybe mirror) each item of a training batch: coordinates and velocity.
+def augment_batch(b: dict, cfg: TrainConfig, step: int, vectors=(0,)) -> dict:
+    """Rotate (and maybe mirror) each item of a training batch: coordinates, the other vector inputs
+    (first indices ``vectors``, from ``input_vectors``) and the velocity.
 
     The matrices depend only on (seed, step), so a resumed run sees the same ones.
     """
@@ -139,7 +139,7 @@ def augment_batch(b: dict, cfg: TrainConfig, step: int) -> dict:
     R = random_orthogonal(rng, b["inputs"].shape[0], reflections=cfg.augment == "rotation_reflection",
                           max_angle=cfg.augment_max_angle)
     R = torch.as_tensor(R, dtype=torch.float32, device=b["inputs"].device)
-    return {**b, "inputs": transform_inputs(b["inputs"], R), "targets": transform_targets(b["targets"], R)}
+    return {**b, "inputs": transform_inputs(b["inputs"], R, vectors), "targets": transform_targets(b["targets"], R)}
 
 
 def loss_fn(cfg: TrainConfig, device: torch.device):
@@ -176,12 +176,13 @@ def _fields(dataset: FullField, device: torch.device, num_workers: int):
         yield field
 
 
-def _predict(model, field, device, amp, R: Optional[torch.Tensor] = None):
+def _predict(model, field, device, amp, R: Optional[torch.Tensor] = None, vectors=(0,)):
     """Predictions (1, s, K_i, 4) per chunk of one whole field, optionally of the field transformed by
-    ``R`` (3, 3) and with the velocity turned back into the original frame."""
+    ``R`` (3, 3) (vector inputs at first indices ``vectors``) with the velocity turned back into the
+    original frame."""
     inputs = [c["inputs"][None] for c in field]
     if R is not None:
-        inputs = [transform_inputs(x, R[None]) for x in inputs]
+        inputs = [transform_inputs(x, R[None], vectors) for x in inputs]
     # One whole field: models with attention see all of its chunks at once.
     with _autocast(device, amp):
         preds = predict_field(model, inputs, field[0]["flow_split"][None], field[0]["time"][None])
@@ -232,6 +233,7 @@ def evaluate_transformed(model: torch.nn.Module, dataset: FullField, device: tor
     transformed = [FieldMetrics(dataset.case_ids, dataset.normalization.target_scale) for _ in transforms]
     sums = {}
     Rs = torch.as_tensor(np.asarray(transforms), dtype=torch.float32, device=device)
+    vectors = input_vectors(dataset.normalization)
     was_training = model.training
     model.eval()
     for field in _fields(dataset, device, num_workers):
@@ -241,7 +243,7 @@ def evaluate_transformed(model: torch.nn.Module, dataset: FullField, device: tor
         key = (int(field[0]["case"]), int(field[0]["snapshots"][0]))
         for m, R in enumerate(Rs):
             acc = np.zeros(len(EQUIVARIANCE_SUMS))
-            for c, pred, ref in zip(field, _predict(model, field, device, amp, R), base):
+            for c, pred, ref in zip(field, _predict(model, field, device, amp, R, vectors), base):
                 _update(transformed[m], c, pred, device)
                 a, b = pred.cpu().double() * scale, ref.cpu().double() * scale
                 d = a - b
@@ -361,8 +363,7 @@ def _loop(run_dir: Path, cfg: TrainConfig, *, resume: bool) -> dict:
     norm = Normalization.load(run_dir / "normalization.json")
     root = Path(cfg.data_root)
 
-    if cfg.augment != "none":
-        check_invariant_inputs(norm)
+    vectors = input_vectors(norm) if cfg.augment != "none" else (0,)
     model = make_model(cfg.model, cfg.model_config(), norm).to(device)
     opt, sched = make_optimizer(model, cfg)
     step, best = 0, {"score": float("inf"), "step": None}
@@ -445,7 +446,7 @@ def _loop(run_dir: Path, cfg: TrainConfig, *, resume: bool) -> dict:
                 b = _to(next(it), device)
                 t_data += time.perf_counter() - t0
                 if cfg.augment != "none":
-                    b = augment_batch(b, cfg, step)
+                    b = augment_batch(b, cfg, step, vectors)
                 with _autocast(device, cfg.amp):
                     pred = model(b["inputs"], b["flow_split"], b["time"])
                 loss = loss_of(pred.float(), b["targets"])
@@ -575,7 +576,7 @@ def _evaluate_run_transformed(run_dir: Path, *, checkpoint: str, part: str, snap
     run_dir = Path(run_dir)
     cfg, ckpt, model, ds, dev = _eval_setup(run_dir, checkpoint, part, snapshot_stride, max_cases, data_root,
                                             device, chunk)
-    check_invariant_inputs(ds.normalization)
+    input_vectors(ds.normalization)  # fails early for inputs it cannot transform
     transforms = random_orthogonal(np.random.default_rng([rotation_seed, 11]), rotations, reflections=reflections,
                                    max_angle=max_angle)
     log.info("and under %d random %s (seed %d, max angle %g degrees)", rotations,

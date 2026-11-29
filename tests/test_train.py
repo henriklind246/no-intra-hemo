@@ -23,8 +23,8 @@ from src.train import cli as train_cli
 from src.train import trainer
 from src.train.config import TrainConfig
 from src.train.metrics import SAC_METRICS, FieldMetrics, metrics_from_sums
-from src.train.symmetry import (check_invariant_inputs, random_orthogonal, transform_inputs,
-                                transform_targets, untransform_outputs)
+from src.train.symmetry import (input_vectors, random_orthogonal, transform_inputs, transform_targets,
+                                untransform_outputs)
 
 from conftest import torch, write_case
 from test_geometry import blood_from_points, tube, tube_volume, write_wall_files
@@ -478,6 +478,7 @@ def test_rotated_evaluation_of_a_run(project):
     assert len(lines) == 1 + 2 * 3 and "velocity_equivariance" in lines[0]
     assert (cfg.run_dir / "eval_test_last_rot2r.json").is_file()
     norm = Normalization.load(cfg.run_dir / "normalization.json")
-    norm.geometry_channels = norm.geometry_channels + ["wall_normal_x"]
-    with pytest.raises(ValueError, match="scalar"):
-        check_invariant_inputs(norm)
+    assert input_vectors(norm) == (0,)
+    norm.geometry_channels = norm.geometry_channels + ["something_new"]
+    with pytest.raises(ValueError, match="something_new"):
+        input_vectors(norm)

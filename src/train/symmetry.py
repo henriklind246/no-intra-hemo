@@ -6,20 +6,24 @@ conditions has the rotated flow:
 
     x' = R x,    u'(R x, t) = R u(x, t),    p'(R x, t) = p(x, t),
 
-and every other input is unchanged: the wall distance and the geodesic
-distances (scalars of the geometry), the outlet flow split (the outlets keep
-their identities) and the time. The origin stays where it is, and so does the
+and every other input is unchanged: the wall distance, the geodesic
+distances and the local diameter (scalars of the geometry), the outlet flow
+split (the outlets keep their identities) and the time. Vector inputs (the
+directional features: wall normal, inlet direction, inlet normal) rotate
+like the coordinates. The origin stays where it is, and so does the
 point where the solver pins the pressure, so gauge pressure is unchanged too.
 
-The normalization divides the coordinates by one scale and the three velocity
-components by one scale, so R applies to the normalized values unchanged;
-nothing has to be done in physical units.
+The normalization divides the coordinates by one scale, the three velocity
+components by one scale, and leaves the vector inputs unscaled, so R applies
+to the normalized values unchanged; nothing has to be done in physical units.
 
     random_orthogonal(rng, n, reflections=..., max_angle=...)   (n, 3, 3) matrices
-    transform_inputs(inputs, R)      coordinates x -> R x  (inputs (B, K, P), x = inputs[..., :3])
+    transform_inputs(inputs, R, vectors)   every 3-vector input v -> R v (inputs (B, K, P); ``vectors``
+                                     are the first indices of the vectors, (0,) = the coordinates)
     transform_targets(y, R)          velocity u -> R u     (y (B, s, K, 4), u = y[..., :3])
     untransform_outputs(y, R)        velocity u -> R^T u   (back to the original frame)
-    check_invariant_inputs(norm)     refuses geometry channels that would have to rotate
+    input_vectors(norm)              those first indices for a normalization's inputs; refuses
+                                     channels it does not know how to transform
 """
 
 from __future__ import annotations
@@ -27,12 +31,14 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from ..data.directions import GROUPS, SCALAR_CHANNELS, VECTOR_GROUPS
 from ..data.geometry import FEATURE_CHANNELS
 
 AUGMENT_MODES = ("none", "rotation", "rotation_reflection")
-# Geometry channels that are scalars (unchanged by R). A vector channel (a gradient or a normal) would
-# have to rotate with the coordinates, so augmentation refuses channels it does not know.
-INVARIANT_GEOMETRY_CHANNELS = frozenset(FEATURE_CHANNELS)
+# Input channels that are scalars (unchanged by R), and vector channels (x, y, z, rotated with the
+# coordinates). Augmentation refuses inputs in neither, rather than transform them wrongly.
+INVARIANT_CHANNELS = frozenset(FEATURE_CHANNELS) | frozenset(SCALAR_CHANNELS)
+VECTOR_CHANNELS = {GROUPS[g]: g for g in VECTOR_GROUPS}
 
 
 def random_orthogonal(rng: np.random.Generator, n: int, *, reflections: bool = False,
@@ -73,10 +79,12 @@ def _rows(v: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
     return (v.reshape(shape[0], -1, 3) @ m.to(v.dtype)).reshape(shape)
 
 
-def transform_inputs(inputs: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
-    """inputs (B, K, P) with the coordinates first; R (B, 3, 3). Returns a new tensor."""
+def transform_inputs(inputs: torch.Tensor, R: torch.Tensor, vectors=(0,)) -> torch.Tensor:
+    """inputs (B, K, P); R (B, 3, 3); ``vectors``: the first index of each 3-vector input (the
+    coordinates are at 0). Returns a new tensor."""
     out = inputs.clone()
-    out[..., :3] = _rows(inputs[..., :3], R.transpose(1, 2))
+    for i in vectors:
+        out[..., i:i + 3] = _rows(inputs[..., i:i + 3], R.transpose(1, 2))
     return out
 
 
@@ -94,8 +102,19 @@ def untransform_outputs(y: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def check_invariant_inputs(norm) -> None:
-    other = [c for c in norm.geometry_channels if c not in INVARIANT_GEOMETRY_CHANNELS]
-    if other:
-        raise ValueError(f"rotating the inputs needs every geometry channel to be a scalar; not known to be: "
-                         f"{other} (vector channels must be rotated too)")
+def input_vectors(norm) -> tuple:
+    """First indices of the 3-vector inputs of ``norm.input_channels``: the coordinates (0) and any
+    vector directional group. Raises for a channel that is neither a known scalar nor in a known vector."""
+    names = list(norm.input_channels)
+    vectors, i = [0], 3
+    while i < len(names):
+        group = tuple(names[i:i + 3])
+        if group in VECTOR_CHANNELS:
+            vectors.append(i)
+            i += 3
+        elif names[i] in INVARIANT_CHANNELS:
+            i += 1
+        else:
+            raise ValueError(f"rotating the inputs needs to know how input {names[i]!r} transforms: it is "
+                             f"neither a known scalar nor part of a known x, y, z vector")
+    return tuple(vectors)

@@ -25,6 +25,10 @@ split only, and converts both ways. The rules:
   origin is always inside the fluid.
 * Distances: each geometry channel divided by its own RMS (wall distances are
   about 50 times smaller than geodesics).
+* Directional inputs (optional, ``--directional``; see directions.py): the
+  wall normal, inlet direction and inlet normal are dimensionless vectors of
+  about unit length and keep scale 1, so they keep their direction and
+  rotate like the coordinates; the local diameter is divided by its RMS.
 * Coordinates: divided by one length, the largest absolute coordinate of any
   training case, so the frame is kept (no rotation, no per-axis stretch) and
   the origin, the pressure reference, stays at zero. Values lie in [-1, 1].
@@ -106,18 +110,24 @@ class Normalization:
     pressure_reference: float = PRESSURE_REFERENCE_PA
     flow_split_swapped: List[str] = field(default_factory=list)
     flow_split_unreliable: List[str] = field(default_factory=list)
+    # Directional inputs after the geometry channels (``aneug directions``); none by default.
+    directional_channels: List[str] = field(default_factory=list)
+    directional_scale: List[float] = field(default_factory=list)
     source: dict = field(default_factory=dict)
 
     # --- construction ------------------------------------------------------
 
     @classmethod
     def from_split(cls, split, out_root: Path, *, swapped: Iterable[str] = (),
-                   unreliable: Iterable[str] = (), source: Optional[dict] = None) -> "Normalization":
+                   unreliable: Iterable[str] = (), directional: Sequence[str] = (),
+                   source: Optional[dict] = None) -> "Normalization":
         """Constants from the training cases of ``split`` (a ``Split``).
 
         ``swapped``: cases whose flowsplit_ratio.txt lists the outlets in the
         reverse order (from ``outlets.flow_split_order``); ``unreliable``:
         cases where that could not be measured. Both are kept in the result.
+        ``directional``: groups of directional inputs to add (``["all"]`` or
+        names from ``directions.GROUPS``); every training case needs them.
         """
         swapped = sorted(set(swapped), key=natural_key)
         cases = split.cases(out_root, "train")
@@ -137,6 +147,7 @@ class Normalization:
         fs_std = fs.std(axis=0)
 
         channels = list(geo)
+        dir_channels, dir_scale = _directional_constants(cases, directional)
         return cls(
             coordinate_scale=coord,
             geometry_channels=channels,
@@ -148,6 +159,8 @@ class Normalization:
             flow_split_std=np.where(fs_std > 1e-12, fs_std, 1.0).tolist(),
             flow_split_swapped=swapped,
             flow_split_unreliable=sorted(set(unreliable), key=natural_key),
+            directional_channels=dir_channels,
+            directional_scale=dir_scale,
             source={"split": split.name, "eligible_sha256": split.document.get("eligible_sha256"),
                     "num_train_cases": len(cases), **(source or {})},
         )
@@ -156,17 +169,27 @@ class Normalization:
 
     @property
     def input_channels(self) -> List[str]:
-        return list(COORDINATE_INPUTS) + list(self.geometry_channels)
+        return list(COORDINATE_INPUTS) + list(self.geometry_channels) + list(self.directional_channels)
 
     @property
     def num_flow_split(self) -> int:
         return len(self.flow_split_mean)
 
-    def point_inputs(self, coordinates: np.ndarray, geometry_features: np.ndarray) -> np.ndarray:
-        """(K, 3) coordinates in m and (K, G) geometry features in m -> (K, 3 + G) float32."""
+    def point_inputs(self, coordinates: np.ndarray, geometry_features: np.ndarray,
+                     directional: Optional[np.ndarray] = None) -> np.ndarray:
+        """(K, 3) coordinates in m, (K, G) geometry features in m and, if this normalization has
+        directional channels, (K, D) directional inputs (``ProcessedCase.directional_inputs``)
+        -> (K, 3 + G + D) float32."""
         x = np.asarray(coordinates, dtype=np.float32) / np.float32(self.coordinate_scale)
         g = np.asarray(geometry_features, dtype=np.float32) / np.asarray(self.geometry_scale, dtype=np.float32)
-        return np.concatenate([x, g], axis=-1)
+        parts = [x, g]
+        if self.directional_channels:
+            if directional is None or directional.shape[-1] != len(self.directional_channels):
+                raise ValueError(f"expected the {len(self.directional_channels)} directional inputs "
+                                 f"{self.directional_channels}")
+            parts.append(np.asarray(directional, dtype=np.float32)
+                         / np.asarray(self.directional_scale, dtype=np.float32))
+        return np.concatenate(parts, axis=-1)
 
     def case_flow_split(self, case) -> Optional[List[float]]:
         """A case's flow split in outlet order (node type 3, node type 4), not normalized."""
@@ -233,7 +256,33 @@ class Normalization:
         return cls.from_dict(json.loads(Path(path).read_text()))
 
 
-def normalization_path(split_path: Path) -> Path:
-    """splits/default.json -> splits/default.normalization.json"""
+def normalization_path(split_path: Path, *, directional: bool = False) -> Path:
+    """splits/default.json -> splits/default.normalization.json (or .directional.normalization.json)"""
     split_path = Path(split_path)
-    return split_path.with_name(f"{split_path.stem}.normalization.json")
+    return split_path.with_name(f"{split_path.stem}{'.directional' if directional else ''}.normalization.json")
+
+
+def _directional_constants(cases, groups: Sequence[str]):
+    """Channel names and scales of the directional inputs: vectors are dimensionless (about unit
+    length) and keep scale 1, so they keep their direction and rotate like the coordinates;
+    the local diameter is divided by its RMS over the training cases."""
+    from .directions import SCALAR_CHANNELS, channels_for
+    from .stats import ChannelStats, pool
+
+    if not groups:
+        return [], []
+    channels = channels_for(groups)
+    missing = [c.case_id for c in cases if not c.has_directions]
+    if missing:
+        raise ValueError(f"{len(missing)} training case(s) have no directional features (run `aneug "
+                         f"directions`), e.g. {missing[:3]}")
+    scale = []
+    for ch in channels:
+        if ch in SCALAR_CHANNELS:
+            point = cases[0].directional["point_channels"]
+            st = pool((ChannelStats.from_dict(c.directional["feature_stats"], point) for c in cases),
+                      len(point)).to_dict(point)[ch]
+            scale.append(_rms(st))
+        else:
+            scale.append(1.0)
+    return channels, scale

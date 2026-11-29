@@ -136,6 +136,37 @@ uses the first four; the aneurysm distance is extra.
     the fluid-facing normals stored in `wall/wall_mesh.npz`, Laplacian
     eigenvectors, or wall shear.
 
+## Directional features
+
+`aneug directions` ([src/data/directions.py](src/data/directions.py)) adds
+where the vessel points and how wide it is, which the distances alone don't
+say. It reads only processed files (coordinates, geometry features,
+`wall_projection.npz`, `wall/wall_mesh.npz`, `geometry.json`), so it works
+after the raw purge and for any new geometry that has been through
+`aneug features`; nothing comes from the CFD solution or from finding the
+aneurysm neck. Output: `directional_features.npy` (N, 7) float32 and
+`directional.json` (written last; marks the stage complete).
+
+| input | per | meaning |
+| --- | --- | --- |
+| `wall_normal_x/y/z` | point | gradient of the wall distance: unit vector from the closest wall point to the point (on the wall: the interpolated wall normal). Flips across the vessel's centre line |
+| `inlet_direction_x/y/z` | point | gradient of `geodesic_inlet`: the local direction away from the inlet through the fluid. Least-squares fit over the point's edges in the fluid graph the geodesics use, averaged over neighbours twice. Length about 1, shorter where distance fronts meet (inside the sac) |
+| `inlet_normal_x/y/z` | case | the inlet cap's normal, pointing into the fluid (the inflow direction); stored in `directional.json`, given to every point |
+| `local_diameter` | point | diameter of the largest wall-free ball containing the point: the vessel diameter in a vessel, the sac's size in the sac, in metres |
+
+On a synthetic tube the wall normal matches the inward radial direction, the
+local diameter is within 1-2% of the tube's, and the inlet direction is
+within a few degrees of the axis (graph distances through a point cloud
+zig-zag a little). About 5 s and 2 GB per 300k-point case.
+
+The model sees them only with a normalization that includes them
+(`aneug normalization --directional`, below): 10 more inputs, 18 in all.
+The vectors keep scale 1 (dimensionless, so they keep their direction and
+rotate like the coordinates under augmentation and `evaluate --rotations`);
+the local diameter is divided by its training RMS. `--directional
+wall_normal,local_diameter` (a comma list of `wall_normal`,
+`inlet_direction`, `inlet_normal`, `local_diameter`) takes a subset.
+
 ## Train/validation/test split
 
 `aneug split` splits by geometry: the unit is the case, so all 80 snapshots of
@@ -177,6 +208,7 @@ to the flow at that time:
 | | inputs | shape |
 |---|---|---|
 | per point | x, y, z, wall_distance, geodesic_inlet, geodesic_outlet3, geodesic_outlet4, geodesic_aneurysm | (N, 8) |
+| per point, optional | the 10 directional inputs (see Directional features), with a `--directional` normalization | (N, 18) in all |
 | per case | outlet flow split | (2,) |
 | per query | prediction time, as a phase of the cycle in [0, 1) | scalar |
 | **output** | u, v, w, gauge pressure | (N, 4) |
@@ -514,6 +546,19 @@ and can be overridden from the environment.
     ```
 
     Commit `splits/default.normalization.json`.
+
+    For the directional features: compute them (a CPU array job, like
+    `features`), then write a second normalization next to the plain one,
+    `splits/default.directional.normalization.json`, and commit it too.
+    Runs use it with `--normalization` (step 11):
+
+    ```bash
+    scripts/msi/submit_directions.sh
+    ```
+
+    ```bash
+    scripts/msi/run.sh normalization --split splits/default.json --directional
+    ```
 
 11. Train on a GPU. Jobs get one H100 on `msigpu` for 7 hours by default
     (`TRAIN_PARTITION`, `TRAIN_GRES`, `TRAIN_TIME` in
