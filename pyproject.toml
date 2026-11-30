@@ -19,7 +19,9 @@ raw = ["torch>=1.13"]
 features = ["torch>=1.13", "scipy>=1.5"]
 # torch is needed to train and evaluate the models (src/train, src/models).
 train = ["torch>=1.13"]
-dev = ["pytest>=7", "torch>=1.13", "scipy>=1.5"]
+# matplotlib draws the figures of `python -m src.train plot-analysis`.
+analysis = ["matplotlib>=3.5"]
+dev = ["pytest>=7", "torch>=1.13", "scipy>=1.5", "matplotlib>=3.5"]
 
 [project.scripts]
 aneug = "src.data.cli:main"

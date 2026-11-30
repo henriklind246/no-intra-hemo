@@ -8,6 +8,12 @@ Commands:
               ``evaluate runs/mlp_baseline --part test [--checkpoint best]``; with
               ``--rotations n [--reflections]`` also under n random rotations, with
               the equivariance error
+    analyze   diagnostics of one or two runs on whole validation cases (error by
+              temporal frequency, region and scale, slices, geometry
+              descriptors): ``analyze runs/a [runs/b] --out analysis/a_vs_b``
+    plot-analysis
+              figures of an analyze output: ``plot-analysis analysis/a_vs_b``
+              (needs matplotlib)
 
 Exit status: 0 when done, 75 when the run was interrupted (SIGTERM, Ctrl-C)
 and can be resumed, 1 on errors.
@@ -58,6 +64,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reflections", action="store_true", help="half of the rotations also mirror the geometry")
     s.add_argument("--max-angle", type=float, default=180.0,
                    help="largest rotation angle in degrees (default 180: uniform over all rotations)")
+
+    s = sub.add_parser("analyze", help="error diagnostics of one or two runs on whole validation cases")
+    s.add_argument("run_dirs", nargs="+", help="one or two run directories (the first picks the cases)")
+    s.add_argument("--out", help="output directory (default: analysis/<run1>[_vs_<run2>])")
+    s.add_argument("--cases", nargs="+", help="case ids (default: --num-cases picked from eval_val_best.csv)")
+    s.add_argument("--num-cases", type=int, default=15)
+    s.add_argument("--snapshot-stride", type=int, default=2,
+                   help="predict every n-th snapshot, evenly over the cycle (default 2: 40 of 80)")
+    s.add_argument("--checkpoint", default="best")
+    s.add_argument("--descriptors-only", action="store_true",
+                   help="only the geometry descriptors and their correlations (no predictions, CPU)")
+    s.add_argument("--data-root", help="processed_data (default: the one the first run trained on)")
+    s.add_argument("--device", default="auto")
+    s.add_argument("--num-workers", type=int, default=4)
+    s.add_argument("--chunk", type=int, help="points per chunk (default: each run's eval_chunk)")
+
+    s = sub.add_parser("plot-analysis", help="figures of an analyze output directory (needs matplotlib)")
+    s.add_argument("out_dir")
     return p
 
 
@@ -73,6 +97,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             result = trainer.train(TrainConfig.from_namespace(args, base))
         elif args.command == "resume":
             result = trainer.resume(Path(args.run_dir), steps=args.steps)
+        elif args.command == "analyze":
+            from . import analysis
+
+            runs = [Path(r) for r in args.run_dirs]
+            out = Path(args.out) if args.out else Path("analysis") / "_vs_".join(r.name for r in runs)
+            analysis.analyze(runs, out, cases=args.cases, num_cases=args.num_cases,
+                             snapshot_stride=args.snapshot_stride, checkpoint=args.checkpoint, device=args.device,
+                             num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root,
+                             predictions=not args.descriptors_only)
+            log.info("wrote %s; figures: python -m src.train plot-analysis %s", out, out)
+            return 0
+        elif args.command == "plot-analysis":
+            try:
+                from .plots import plot_analysis
+
+                files = plot_analysis(Path(args.out_dir))
+            except ImportError as exc:
+                log.error("%s: plot-analysis needs matplotlib (pip install matplotlib)", exc)
+                return 1
+            for f in files:
+                log.info("wrote %s", f)
+            return 0
         else:
             trainer.evaluate_run(Path(args.run_dir), checkpoint=args.checkpoint, part=args.part,
                                  snapshot_stride=args.snapshot_stride, max_cases=args.max_cases,

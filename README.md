@@ -452,6 +452,38 @@ field costs n + 1 predictions, so use fewer cases or snapshots:
 scripts/msi/submit_train.sh evaluate runs/linearno --part val --max-cases 15 --snapshot-stride 10 --rotations 4 --reflections
 ```
 
+**Diagnostics** (`analyze`, [src/train/analysis.py](src/train/analysis.py)).
+For one or two runs (the first picks the cases) and about 15 validation
+cases, every case is predicted at evenly spaced snapshots over the whole
+cycle (every 2nd by default) and the error is taken apart. Each split points
+to a different fix:
+
+| file | what | points to |
+|---|---|---|
+| `frequency.csv` | the error over the cycle in temporal Fourier components: time mean (k = 0) and harmonics k = 1, 2, ... (shares add up to 1), by sac / vessel / all | mostly k = 0: geometry -> flow structure; mostly k >= 1: the time formulation |
+| `harmonics.csv` | the CFD's own content: time-varying share of the energy, share in the first k harmonics, and two model-free references: the true time mean, or the previous snapshot, used as the prediction | how many harmonics a Fourier-in-time output would need; how hard the time dependence is |
+| `regions.csv` | error by wall distance, local diameter, sac / vessel: relative L2 and share of points and of error | near-wall (locality, later WSS) vs. core |
+| `smoothness.csv` | at peak inflow and diastole, predicted / CFD RMS vorticity and velocity-gradient magnitude, and the vorticity error, from one least-squares gradient on one neighbour graph | below 1: over-smoothed (a local operator); about 1 with large errors: structures in the wrong place (global) |
+| `descriptors.csv`, `descriptor_correlations.json` | every training and validation case's sac size, inlet and outlet diameters, size ratio, sac share of the wall, inlet angle, flow split, distance to its nearest training case; Spearman correlations with each run's per-case errors | which geometries are hard; whether hard means unlike the training set (data-limited) |
+| `slices/<case>.npz` | speed and error on the plane through sac, inlet and outlet 3, peak inflow and time mean, CFD and each run | what the error looks like |
+| `summary.json` | all of it pooled over the cases | |
+
+Cases: by default the 3 hardest by sac velocity error, with two runs the 3
+where they differ most, and the rest spread over the ranking (from the
+first run's `eval_val_best.csv`, so run `evaluate --part val` first), or
+`--cases`. Pressure is centered per snapshot. `--descriptors-only` skips the
+predictions (CPU, no checkpoint). `plot-analysis DIR` draws
+`figures/summary.png` and a slice figure per case (needs matplotlib, e.g.
+locally after copying the output directory, which is small).
+
+```bash
+EVAL_TIME=02:00:00 scripts/msi/submit_train.sh analyze runs/linearno runs/linearno_dir --out analysis/linearno_vs_dir
+```
+
+```bash
+python -m src.train plot-analysis analysis/linearno_vs_dir
+```
+
 **Run directory** `runs/<name>/`: `config.json`, copies of the split and
 normalization, `metrics.jsonl`, `train.log`, `last.pt`, `best.pt`,
 `status.json`, and `eval_<part>_<checkpoint>.json/.csv` from `evaluate`.
