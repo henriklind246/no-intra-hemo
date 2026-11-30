@@ -24,13 +24,15 @@
 : "${TASK_MEM:=16G}"         # mmap load needs far less; 16G covers the largest (~5.7 GB) archive even without mmap
 : "${TASK_CPUS:=2}"
 
-# Slurm settings for training (submit_train.sh): one H100 on msigpu, as in the
-# AhmedML benchmark jobs. Check the partition's time limit and GPUs with
-#   sinfo -p msigpu -o "%P %G %l"
-# (an A100 instead: TRAIN_PARTITION=a100-4 TRAIN_GRES=gpu:a100:1).
-: "${TRAIN_PARTITION:=msigpu}"
-: "${TRAIN_GRES:=gpu:h100:1}"
-: "${TRAIN_TIME:=07:00:00}"  # a longer run saves last.pt at the limit; continue it with `resume`
+# Slurm settings for training (submit_train.sh): one A100 on a100-4 for 14 hours
+# (a LinearNO run took 5 h on an H100 and needs little GPU memory; the A100 is
+# slower, by roughly 1.5-2.5x for this model). Check the partition's time
+# limit and GPUs with
+#   sinfo -p a100-4 -o "%P %G %l"
+# (an H100 instead: TRAIN_PARTITION=msigpu TRAIN_GRES=gpu:h100:1 TRAIN_TIME=07:00:00).
+: "${TRAIN_PARTITION:=a100-4}"
+: "${TRAIN_GRES:=gpu:a100:1}"
+: "${TRAIN_TIME:=14:00:00}"  # a longer run saves last.pt at the limit; continue it with `resume`
 : "${TRAIN_MEM:=64G}"
 : "${TRAIN_CPUS:=12}"        # DataLoader workers (num_workers, default 8) + main process
 

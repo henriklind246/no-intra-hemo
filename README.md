@@ -650,7 +650,7 @@ and can be overridden from the environment.
     scripts/msi/run.sh normalization --split splits/default.json --directional
     ```
 
-11. Train on a GPU. Jobs get one H100 on `msigpu` for 7 hours by default
+11. Train on a GPU. Jobs get one A100 on `a100-4` for 14 hours by default
     (`TRAIN_PARTITION`, `TRAIN_GRES`, `TRAIN_TIME` in
     [scripts/msi/config.sh](scripts/msi/config.sh)); a run that needs longer
     saves `last.pt` at the limit and continues with `resume`. Every job
@@ -659,7 +659,7 @@ and can be overridden from the environment.
     limit:
 
     ```bash
-    sinfo -p msigpu -o "%P %G %l"
+    sinfo -p a100-4 -o "%P %G %l"
     ```
 
     A short LinearNO smoke run first (300 steps, validation on 4 cases). Its
