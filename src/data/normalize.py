@@ -32,6 +32,13 @@ split only, and converts both ways. The rules:
 * Coordinates: divided by one length, the largest absolute coordinate of any
   training case, so the frame is kept (no rotation, no per-axis stretch) and
   the origin, the pressure reference, stays at zero. Values lie in [-1, 1].
+* Canonical frame (optional, ``--canonical``; see canonical.py): each case
+  is first rotated about the origin into its own frame (inlet normal along
+  z, a reference direction towards x), with its velocity and vector
+  inputs; the reference is the rule best conditioned on the training cases
+  (``canonical_axis``). The coordinate
+  scale is then the largest distance from the origin over the training
+  cases, so the rotated coordinates stay in [-1, 1].
 * Flow split: each value standardized over the training cases (z-score); the
   raw fractions vary over a narrow range.
 * Time: snapshot ``k`` of ``T`` is phase ``k / T`` in [0, 1). The physical
@@ -113,13 +120,16 @@ class Normalization:
     # Directional inputs after the geometry channels (``aneug directions``); none by default.
     directional_channels: List[str] = field(default_factory=list)
     directional_scale: List[float] = field(default_factory=list)
+    # Rotate every case into its canonical frame (canonical.py) before normalizing, x axis by this rule.
+    canonical_frame: bool = False
+    canonical_axis: str = "sac"
     source: dict = field(default_factory=dict)
 
     # --- construction ------------------------------------------------------
 
     @classmethod
     def from_split(cls, split, out_root: Path, *, swapped: Iterable[str] = (),
-                   unreliable: Iterable[str] = (), directional: Sequence[str] = (),
+                   unreliable: Iterable[str] = (), directional: Sequence[str] = (), canonical: bool = False,
                    source: Optional[dict] = None) -> "Normalization":
         """Constants from the training cases of ``split`` (a ``Split``).
 
@@ -128,14 +138,28 @@ class Normalization:
         cases where that could not be measured. Both are kept in the result.
         ``directional``: groups of directional inputs to add (``["all"]`` or
         names from ``directions.GROUPS``); every training case needs them.
+        ``canonical``: rotate each case into its canonical frame (needs the
+        directional stage for the inlet normal); the coordinate scale is then
+        the largest distance from the origin, which rotations keep, so the
+        rotated coordinates stay in [-1, 1].
         """
         swapped = sorted(set(swapped), key=natural_key)
         cases = split.cases(out_root, "train")
         stats = split.train_stats
         sol, geo = stats["solution"], stats["geometry"]
 
-        coord = max(float(np.abs(np.r_[c.metadata["coordinate_bbox"]["min"],
-                                       c.metadata["coordinate_bbox"]["max"]]).max()) for c in cases)
+        if canonical:
+            missing = [c.case_id for c in cases if not c.has_directions]
+            if missing:
+                raise ValueError(f"the canonical frame needs the inlet normal of `aneug directions`; "
+                                 f"{len(missing)} training case(s) lack it, e.g. {missing[:3]}")
+            coord = max(_largest_corner_norm(c.metadata["coordinate_bbox"]) for c in cases)
+            from .canonical import choose_axis_rule
+
+            axis_rule, axis_stats = choose_axis_rule(cases)
+        else:
+            coord = max(float(np.abs(np.r_[c.metadata["coordinate_bbox"]["min"],
+                                           c.metadata["coordinate_bbox"]["max"]]).max()) for c in cases)
         splits = [_ordered(c.flow_split, c.case_id in swapped) for c in cases]
         if any(s is None for s in splits):
             missing = [c.case_id for c, s in zip(cases, splits) if s is None]
@@ -161,8 +185,12 @@ class Normalization:
             flow_split_unreliable=sorted(set(unreliable), key=natural_key),
             directional_channels=dir_channels,
             directional_scale=dir_scale,
+            canonical_frame=bool(canonical),
+            canonical_axis=axis_rule if canonical else "sac",
             source={"split": split.name, "eligible_sha256": split.document.get("eligible_sha256"),
-                    "num_train_cases": len(cases), **(source or {})},
+                    "num_train_cases": len(cases),
+                    **({"canonical_axis_rules_on_training_cases": axis_stats} if canonical else {}),
+                    **(source or {})},
         )
 
     # --- inputs ------------------------------------------------------------
@@ -256,10 +284,17 @@ class Normalization:
         return cls.from_dict(json.loads(Path(path).read_text()))
 
 
-def normalization_path(split_path: Path, *, directional: bool = False) -> Path:
-    """splits/default.json -> splits/default.normalization.json (or .directional.normalization.json)"""
+def normalization_path(split_path: Path, *, directional: bool = False, canonical: bool = False) -> Path:
+    """splits/default.json -> splits/default[.directional][.canonical].normalization.json"""
     split_path = Path(split_path)
-    return split_path.with_name(f"{split_path.stem}{'.directional' if directional else ''}.normalization.json")
+    tags = ".directional" * bool(directional) + ".canonical" * bool(canonical)
+    return split_path.with_name(f"{split_path.stem}{tags}.normalization.json")
+
+
+def _largest_corner_norm(bbox: dict) -> float:
+    """The largest distance from the origin of any point in the box: a bound that rotations keep."""
+    lo, hi = np.asarray(bbox["min"], dtype=np.float64), np.asarray(bbox["max"], dtype=np.float64)
+    return float(np.linalg.norm(np.maximum(np.abs(lo), np.abs(hi))))
 
 
 def _directional_constants(cases, groups: Sequence[str]):

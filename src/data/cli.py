@@ -31,7 +31,9 @@ Commands:
              (from its training cases) to splits/<name>.normalization.json,
              with the cases whose flow split `aneug outlets` found reversed;
              --directional adds the directional features to the inputs
-             (splits/<name>.directional.normalization.json)
+             (splits/<name>.directional.normalization.json); --canonical
+             rotates every case into its own frame first
+             (splits/<name>.canonical.normalization.json)
     outlets  measure the flow through each outlet cap and report which
              flowsplit_ratio.txt value belongs to which outlet node type
 
@@ -265,7 +267,7 @@ def cmd_normalization(args) -> int:
     split = splits.Split.load(split_file)
     groups = [g for g in args.directional.split(",") if g] if args.directional else []
     path = (Path(args.output) if args.output else
-            normalize.normalization_path(split_file, directional=bool(groups)))
+            normalize.normalization_path(split_file, directional=bool(groups), canonical=args.canonical))
     if path.exists() and not args.overwrite:
         log.error("%s exists (use --overwrite)", path)
         return 1
@@ -282,16 +284,39 @@ def cmd_normalization(args) -> int:
     try:
         norm = normalize.Normalization.from_split(
             split, out_dir, swapped=order["swapped"], unreliable=order["unreliable"], directional=groups,
+            canonical=args.canonical,
             source={"outlets_rule": order.get("rule")} if order.get("rule") else None)
     except (FileNotFoundError, ValueError) as exc:
         log.error("%s", exc)
         return 1
+    if args.canonical:
+        from .canonical import MIN_ANGLE_DEG, canonical_rotation
+
+        used = {}
+        for part in ("train", "val", "test"):
+            for cid in split.ids(part):
+                _, info = canonical_rotation(processed.ProcessedCase(out_dir / cid), norm.canonical_axis)
+                used.setdefault(info["x_axis_from"], []).append(cid)
+        stats = norm.source["canonical_axis_rules_on_training_cases"]
+        norm.source["canonical"] = {
+            "axis_rule": norm.canonical_axis, "min_angle_deg": MIN_ANGLE_DEG,
+            "x_axis_from_all_cases": {k: len(v) for k, v in used.items()},
+            "fallback_cases": sorted((c for k, v in used.items() if k != norm.canonical_axis for c in v),
+                                     key=layout.natural_key)}
+        for rule, st in stats.items():
+            log.info("canonical x axis rule %-8s well-conditioned (>= %g deg off the inlet axis) for %d of %d "
+                     "training cases; angle min %.1f, p05 %.1f, median %.1f deg", rule, MIN_ANGLE_DEG,
+                     st["well_conditioned"], st["cases"], st["min_deg"], st["p05_deg"], st["median_deg"])
+        log.info("using rule %r; x axis over all split cases from %s", norm.canonical_axis,
+                 norm.source["canonical"]["x_axis_from_all_cases"])
     norm.save(path)
     doc = norm.to_dict()
     _print_json({"normalization": str(path), **{k: doc[k] for k in (
         "coordinate_scale", "geometry_channels", "geometry_scale", "velocity_scale", "pressure_reference",
         "pressure_scale", "flow_split_mean", "flow_split_std", "flow_split_swapped",
-        "flow_split_unreliable", "directional_channels", "directional_scale")}})
+        "flow_split_unreliable", "directional_channels", "directional_scale", "canonical_frame",
+        "canonical_axis")},
+                 **({"canonical": norm.source["canonical"]} if args.canonical else {})})
     return 0
 
 
@@ -400,6 +425,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also give the model the directional features (`aneug directions`): 'all', or a comma "
                         "list of wall_normal, inlet_direction, inlet_normal, local_diameter. Default output: "
                         "<name>.directional.normalization.json, next to the plain one")
+    s.add_argument("--canonical", action="store_true",
+                   help="rotate every case into its canonical frame (inlet normal along z; x from the reference "
+                        "direction best conditioned on the training cases; needs `aneug directions`). Default "
+                        "output: <name>[.directional].canonical.normalization.json")
     s.set_defaults(func=cmd_normalization)
 
     s = sub.add_parser("outlets", parents=[common],

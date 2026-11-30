@@ -383,6 +383,45 @@ original orientation, as for runs without augmentation. Augmentation
 refuses geometry channels it does not know to be scalars: a vector channel
 (a gradient or a normal) would have to rotate too.
 
+**Canonical orientation** (`aneug normalization --canonical`,
+[src/data/canonical.py](src/data/canonical.py)). Instead of teaching the
+model to ignore orientation, every case is rotated about the origin into
+its own frame before normalizing: z along the inlet normal (into the fluid),
+x along a reference direction made perpendicular to z, y = z cross x (a
+proper rotation). Coordinates, velocity targets and vector inputs rotate;
+pressure, distances and scalars do not. The reference direction is one of
+three rules, the same for every case so the frame means the same thing
+across the dataset:
+
+| rule | direction |
+|---|---|
+| `sac` | inlet centroid -> sac centroid |
+| `outlets` | outlet 4 centroid -> outlet 3 centroid (how the bifurcation lies) |
+| `outlet3` | inlet centroid -> outlet 3 centroid |
+
+A direction closer than 15 degrees to the inlet axis is ill-conditioned
+(its perpendicular part is small, so small shape differences would swing
+x). The command picks the rule that is well-conditioned for the most
+training cases, logs each rule's angle statistics, stores the choice as
+`canonical_axis`, and lists the cases where it is not (they fall back to the
+other rules, then a coordinate axis). The coordinate scale becomes the
+largest distance from the origin, so rotated coordinates stay in [-1, 1].
+It needs the directional stage (for the oriented inlet normal) but not the
+directional inputs: `--canonical` alone gives the plain 8 inputs, and
+`--canonical --directional` both. Relative L2 errors are the same in either
+frame, so evaluation is unchanged; `analyze` turns predictions back into each
+case's frame. Tested with an exactly rotated copy of a case: the same inputs
+and targets in the canonical frame, and a trained model's predictions for the
+copy are the rotation of those for the original.
+
+```bash
+scripts/msi/run.sh normalization --split splits/default.json --canonical
+```
+
+```bash
+scripts/msi/submit_train.sh train --config configs/linearno.json --name linearno_canon --normalization splits/default.canonical.normalization.json
+```
+
 **I/O.** Each item reads a whole snapshot slab (~8 MB), however few points it
 keeps, so an epoch (508 cases x 80 snapshots) reads about 325 GB. The log
 line reports `data wait`: when it is high, raise `points` (nearly free) or

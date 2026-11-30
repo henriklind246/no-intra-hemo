@@ -175,6 +175,9 @@ class _Run:
             if out is None:
                 out = np.empty((len(snapshots),) + full.shape, dtype=np.float32)
             out[index[int(field[0]["snapshots"][0])]] = self.norm.physical(full)
+        R = ds.case_rotation(0)
+        if R is not None:  # canonical frame -> the case's own frame (u = R^T u')
+            out[..., :3] = out[..., :3] @ R.astype(np.float32)
         return out
 
 

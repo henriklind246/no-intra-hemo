@@ -34,6 +34,12 @@ Both return, for K points and s snapshots:
     snapshots   (s,)      snapshot indices
     points      (K,)      point indices within the case
 
+With a canonical-frame normalization every case is first rotated into its
+own frame (``canonical.py``): coordinates, velocity targets and vector
+inputs, so inputs and targets are both in that frame (pressure, distances
+and scalars do not change). ``case_rotation(i)`` gives the rotation, to turn
+predictions back (``u = R^T u'``).
+
 ``FullField`` items also hold ``sac`` (K,) bool, the points whose closest wall
 is the aneurysm sac (``ProcessedCase.sac_mask``), for the sac-region metrics.
 
@@ -49,6 +55,8 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
+from .canonical import canonical_rotation
+from .directions import GROUPS, VECTOR_GROUPS
 from .normalize import Normalization
 from .processed import ProcessedCase
 
@@ -59,6 +67,7 @@ class _CaseInfo:
     num_points: int
     num_snapshots: int
     flow_split: np.ndarray  # normalized
+    rotation: Optional[np.ndarray] = None  # (3, 3) into the canonical frame, if the normalization uses it
 
 
 class _CaseDataset:
@@ -87,13 +96,20 @@ class _CaseDataset:
             if c.geometry_channels != normalization.geometry_channels:
                 raise ValueError(f"{c.case_id}: geometry channels {c.geometry_channels} differ from the "
                                  f"normalization's {normalization.geometry_channels}")
-            if normalization.directional_channels and not c.has_directions:
+            if (normalization.directional_channels or normalization.canonical_frame) and not c.has_directions:
                 raise FileNotFoundError(f"{cid}: no directional features; run `aneug directions`")
             fs = normalization.case_flow_split(c)  # outlet order
             if fs is None:
                 raise ValueError(f"{c.case_id}: no flow split")
-            self.cases.append(_CaseInfo(c.case_id, c.num_points, c.num_snapshots, normalization.flow_split(fs)))
+            rotation = (canonical_rotation(c, normalization.canonical_axis)[0] if normalization.canonical_frame
+                        else None)
+            self.cases.append(_CaseInfo(c.case_id, c.num_points, c.num_snapshots, normalization.flow_split(fs),
+                                        rotation))
         self._open: "OrderedDict[int, ProcessedCase]" = OrderedDict()
+
+    def case_rotation(self, i: int) -> Optional[np.ndarray]:
+        """(3, 3) rotation of case ``i`` into its canonical frame, or None without one."""
+        return self.cases[i].rotation
 
     def _case(self, i: int) -> ProcessedCase:
         """Open case ``i``, keeping at most ``max_open_cases`` cases' memory maps open."""
@@ -116,6 +132,8 @@ class _CaseDataset:
         x, g = c.coordinates[points], c.geometry_features[points]
         d = c.directional_inputs(norm.directional_channels, points) if norm.directional_channels else None
         y = np.stack([c.solution[t, points] for t in snapshots])
+        if info.rotation is not None:
+            x, d, y = _rotate(info.rotation, x, d, y, norm.directional_channels)
         if isinstance(points, slice):
             points = np.arange(points.start, points.stop)
         return {
@@ -127,6 +145,22 @@ class _CaseDataset:
             "snapshots": np.asarray(snapshots, dtype=np.int64),
             "points": np.asarray(points, dtype=np.int64),
         }
+
+
+def _rotate(R: np.ndarray, x: np.ndarray, d: Optional[np.ndarray], y: np.ndarray, channels: Sequence[str]):
+    """Into the canonical frame: coordinates, the velocity and every x, y, z vector input times R."""
+    Rt = R.T.astype(np.float32)
+    x = np.asarray(x, dtype=np.float32) @ Rt
+    y = np.array(y, dtype=np.float32)
+    y[..., :3] = y[..., :3] @ Rt
+    if d is not None:
+        d = np.array(d, dtype=np.float32)
+        for name in VECTOR_GROUPS:
+            first = GROUPS[name][0]
+            if first in channels:
+                i = list(channels).index(first)
+                d[:, i:i + 3] = d[:, i:i + 3] @ Rt
+    return x, d, y
 
 
 class SampledPoints(_CaseDataset):
