@@ -14,8 +14,9 @@
 #   scripts/msi/submit_preprocess.sh "" --overwrite   # extra args go to `aneug convert`
 #
 # STAGE=features runs `aneug features` instead (scripts/msi/submit_features.sh
-# does this), and STAGE=directions `aneug directions`
-# (scripts/msi/submit_directions.sh); without a case file they take every
+# does this), STAGE=directions `aneug directions`
+# (scripts/msi/submit_directions.sh) and STAGE=wss `aneug wss`
+# (scripts/msi/submit_wss.sh); without a case file they take every
 # processed case.
 set -euo pipefail
 
@@ -23,8 +24,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO_DIR/scripts/msi/config.sh"
 STAGE="${STAGE:-convert}"
 case "$STAGE" in
-    convert|features|directions) ;;
-    *) echo "STAGE must be convert, features or directions, not '$STAGE'" >&2; exit 1 ;;
+    convert|features|directions|wss) ;;
+    *) echo "STAGE must be convert, features, directions or wss, not '$STAGE'" >&2; exit 1 ;;
 esac
 
 CASES_ARG="${1:-}"
@@ -39,7 +40,7 @@ CASES_FILE="$JOBS_DIR/${STAGE}_cases_$STAMP.csv"
 
 if [[ -n "$CASES_ARG" ]]; then
     cp "$CASES_ARG" "$CASES_FILE"
-elif [[ "$STAGE" == features || "$STAGE" == directions ]]; then
+elif [[ "$STAGE" == features || "$STAGE" == directions || "$STAGE" == wss ]]; then
     # index.csv lists the complete processed cases.
     "$REPO_DIR/scripts/msi/run.sh" index > /dev/null || true
     cp "$OUT_DIR/index.csv" "$CASES_FILE"

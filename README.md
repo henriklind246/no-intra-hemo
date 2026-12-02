@@ -516,12 +516,81 @@ predictions (CPU, no checkpoint). `plot-analysis DIR` draws
 locally after copying the output directory, which is small).
 
 ```bash
-EVAL_TIME=02:00:00 scripts/msi/submit_train.sh analyze runs/linearno runs/linearno_dir --out analysis/linearno_vs_dir
+scripts/msi/submit_train.sh analyze runs/linearno runs/linearno_dir --out analysis/linearno_vs_dir
 ```
 
 ```bash
 python -m src.train plot-analysis analysis/linearno_vs_dir
 ```
+
+**Wall shear stress** (`wss`, [src/train/wss.py](src/train/wss.py)). The
+models never see WSS during training; this derives it from the predicted
+velocity and scores it against the solver's WSS with the metrics of the
+published WSS surrogates on AneuG-Flow, so the numbers can be put next to
+theirs. It needs the solver's WSS copied out of the raw files first
+(`aneug wss`, step 8b under *Running on MSI*).
+
+How WSS comes from a velocity field: at every wall mesh node a weighted
+least-squares fit over the 32 nearest volume points (no-slip: zero on the
+wall, with tangential quadratic terms for the wall's curvature) gives
+du/dn; WSS = mu(shear rate) times its tangential part, with the CFD's
+Carreau viscosity law ([src/data/wss.py](src/data/wss.py); `--newtonian MU`
+for a constant). The fit is linear in the velocity, so it is a fixed
+stencil per case. On a tube with a boundary-layer point cloud it is exact
+for Poiseuille flow and within 0.4% for a blunter (1 - r^4) profile; on
+the real meshes the floor below measures it. Three comparisons per case:
+
+| comparison | what it measures |
+|---|---|
+| `<run> vs solver` | the number to compare with the literature |
+| `cfd_velocity vs solver` | the floor: the same post-processing on the CFD's own velocity. The model can't do better than this |
+| `<run> vs cfd_velocity` | the model's own error, with the post-processing error cancelled |
+
+Metrics over the wall nodes (all, and sac), per snapshot (every 4th by
+default) and then averaged over snapshots, then mean and median over cases: `rel_l2` = ||e(t)|| /
+||w(t)|| over all nodes and components (RHSIA's rL2); `rel_l2_peak` = RMS
+error / the case's peak nodal |w| over the cycle (the reading of RHSIA's
+"max-based" rL2* that fits their rL2/rL2* ratios; `rel_l2_cyclemax` is the
+literal one, the cycle's largest ||w(t)||); `magnitude_rel_l2` for |w|
+only. Also TAWSS, OSI and RRT per node over the evaluated snapshots, with
+`rel_l2` and `rel_l2_peak`. Outputs (default `analysis/wss_<part>_<runs>`):
+`snapshots.csv`, `cases.csv`, `stencils.csv` (valid nodes and the solver's
+sign convention per case), `summary.json` (with the literature numbers
+below).
+
+Published results on AneuG-Flow transient WSS (percent):
+
+| paper | model (training cases) | rL2 | rL2* |
+|---|---|---|---|
+| RHSIA, [arXiv 2601.19876](https://arxiv.org/abs/2601.19876) | graph transformer T1* (520 + steady augmentation) | 26.98 | 2.84 |
+| | graph transformer T1 (520) | 32.51 | 3.45 |
+| | graph U-Net U1 (520) | 36.88 | 4.05 |
+| | LaB-VATr V1 (720) | 32.13 | 3.87 |
+| | LaB-GATr G1 (720) | 38.44 | 4.79 |
+| | T1*: TAWSS / OSI / RRT | 13.54 / 68.35 / 17.31 | 3.81 / 5.34 / 2.62 |
+
+Caveats when comparing: those models predict WSS directly with WSS
+supervision on 520-720 training cases and a random 9:1 split of 808
+pulsatile cases (the split, frame count and rL2* formula are not fully
+specified). The operators here are trained only on volume velocity and
+pressure (508 training cases, the geometry-grouped split), and their WSS
+error also includes the post-processing floor. The AneuG-Flow paper's own
+benchmark (4.67% for a "normalized WSS pattern", PointNet / graph U-Net)
+is on steady cases and is not comparable.
+
+```bash
+scripts/msi/submit_train.sh wss runs/linearno --part val --floor-only
+```
+
+```bash
+scripts/msi/submit_train.sh wss runs/linearno --part val
+```
+
+Both run as the evaluation job (one A100, 30 minutes). Nearly all the time
+is predicting full fields: by default every 4th snapshot (20 per cycle),
+63 cases x 20 = 1260 fields, about 15 minutes for one run. Run one run per
+job; every file is rewritten after each case, so a job that does hit the
+limit keeps the cases it finished (`complete` in summary.json).
 
 **Run directory** `runs/<name>/`: `config.json`, copies of the split and
 normalization, `metrics.jsonl`, `train.log`, `last.pt`, `best.pt`,
@@ -616,6 +685,20 @@ and can be overridden from the environment.
    The case list defaults to every processed case. `run.sh index` then
    reports `num_with_geometry`, `geometry_failed` and
    `geometry_with_warnings`.
+
+   **8b. Copy the solver's wall shear stress** out of the raw
+   `wall_data.pt` files (needed by `python -m src.train wss`; about 34 MB per
+   case, 21 GB in all). It also needs the raw files, so run it **before the
+   scratch purge**; it checks the node matching and compares the solver's
+   viscosity with the Carreau law used for predicted WSS:
+
+   ```bash
+   scripts/msi/run.sh wss stable_0
+   ```
+
+   ```bash
+   scripts/msi/submit_wss.sh
+   ```
 
 9. Make the split once the features are done:
 

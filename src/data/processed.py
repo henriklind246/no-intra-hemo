@@ -163,6 +163,24 @@ class ProcessedCase:
                 raise KeyError(f"{self.case_id}: no directional channel {c!r}")
         return np.stack(cols, axis=1) if cols else np.zeros((k, 0), dtype=np.float32)
 
+    @property
+    def has_wss(self) -> bool:
+        return layout.has_wss(self.path)
+
+    @cached_property
+    def wss_metadata(self) -> dict:
+        """wall/wss.json: checks of the solver's WSS (``aneug wss``)."""
+        if not self.has_wss:
+            raise FileNotFoundError(f"{self.path}: no solver WSS; run `aneug wss {self.case_id}` (needs the raw data)")
+        with open(self.path / layout.WALL_SUBDIR / layout.WSS_METADATA_FILE) as f:
+            return json.load(f)
+
+    @cached_property
+    def wss(self) -> np.ndarray:
+        """(T, M, 3) float32 solver wall shear stress in Pa at the wall mesh nodes, memory-mapped."""
+        self.wss_metadata
+        return np.load(self.path / layout.WALL_SUBDIR / layout.WSS_FILE, mmap_mode="r")
+
     @cached_property
     def sac_mask(self) -> np.ndarray:
         """(N,) bool: the points whose closest wall point is on the aneurysm sac (wall node type 1).

@@ -36,8 +36,10 @@
 : "${TRAIN_MEM:=64G}"
 : "${TRAIN_CPUS:=12}"        # DataLoader workers (num_workers, default 8) + main process
 
-# Slurm settings for `submit_train.sh evaluate`: inference only, much shorter
-# than training, so one A100 for 30 minutes.
+# Slurm settings for `submit_train.sh evaluate`, `analyze` and `wss`: inference
+# only, much shorter than training, so one A100 for 30 minutes (each fits: the
+# 15-case analysis of two runs took 14 min, `wss` of one run on the 63
+# validation cases about 15).
 : "${EVAL_PARTITION:=a100-4}"
 : "${EVAL_GRES:=gpu:a100:1}"
 : "${EVAL_TIME:=00:30:00}"

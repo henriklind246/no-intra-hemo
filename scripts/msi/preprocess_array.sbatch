@@ -8,8 +8,8 @@
 #
 # Do not sbatch this file directly. scripts/msi/submit_preprocess.sh passes the
 # account, partition, array range, time, memory, CPUs and log paths, and sets
-# the REPO_DIR, CASES_FILE, NUM_SHARDS and STAGE (convert or features)
-# variables this script needs (STAGE: convert, features or directions).
+# the REPO_DIR, CASES_FILE, NUM_SHARDS and STAGE variables this script
+# needs (STAGE: convert, features, directions or wss).
 #SBATCH --job-name=aneug-preprocess
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
