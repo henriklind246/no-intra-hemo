@@ -1,0 +1,122 @@
+{
+  "normalization_version": 2,
+  "input_channels": [
+    "x",
+    "y",
+    "z",
+    "wall_distance",
+    "geodesic_inlet",
+    "geodesic_outlet3",
+    "geodesic_outlet4",
+    "geodesic_aneurysm"
+  ],
+  "target_channels": [
+    "u",
+    "v",
+    "w",
+    "gauge_pressure"
+  ],
+  "coordinate_scale": 0.041482565226873505,
+  "geometry_channels": [
+    "wall_distance",
+    "geodesic_inlet",
+    "geodesic_outlet3",
+    "geodesic_outlet4",
+    "geodesic_aneurysm"
+  ],
+  "geometry_scale": [
+    0.0005241953719109597,
+    0.019423751899749944,
+    0.021360997102221255,
+    0.02219822313708859,
+    0.004807696501967873
+  ],
+  "velocity_scale": 0.23435576893978505,
+  "pressure_scale": 406.02794647029543,
+  "flow_split_mean": [
+    0.6078498937248245,
+    0.3921501067445034
+  ],
+  "flow_split_std": [
+    0.0756868905565609,
+    0.07568689129244838
+  ],
+  "pressure_reference": 101325.0,
+  "flow_split_swapped": [
+    "stable_145",
+    "stable_154",
+    "stable_155",
+    "stable_174",
+    "stable_210",
+    "stable_263",
+    "stable_4132",
+    "stable_4144",
+    "stable_4167",
+    "stable_4175",
+    "stable_4203",
+    "stable_4279",
+    "stable_4334",
+    "stable_4427"
+  ],
+  "flow_split_unreliable": [
+    "stable_109",
+    "stable_184",
+    "stable_200",
+    "stable_4211",
+    "stable_4265",
+    "stable_4339",
+    "stable_4432",
+    "stable_4464"
+  ],
+  "directional_channels": [],
+  "directional_scale": [],
+  "canonical_frame": true,
+  "canonical_axis": "outlets",
+  "source": {
+    "split": "default",
+    "eligible_sha256": "9d429278345f0995ea8db4c6bd6a85c20cd53b5cb6bf7d39be209bd136b87a74",
+    "num_train_cases": 508,
+    "canonical_axis_rules_on_training_cases": {
+      "sac": {
+        "well_conditioned": 99,
+        "cases": 508,
+        "min_deg": 0.522766941114612,
+        "p05_deg": 2.722650857217828,
+        "median_deg": 9.544137362367138
+      },
+      "outlets": {
+        "well_conditioned": 508,
+        "cases": 508,
+        "min_deg": 42.024358700923585,
+        "p05_deg": 58.85850833830754,
+        "median_deg": 77.8282747507613
+      },
+      "outlet3": {
+        "well_conditioned": 424,
+        "cases": 508,
+        "min_deg": 2.4058809681574664,
+        "p05_deg": 11.059643479323748,
+        "median_deg": 21.025141084271034
+      }
+    },
+    "outlets_rule": "swap if measured and file fractions lie on opposite sides of 0.5, each >= 0.05 away; unreliable if the error exceeds 0.1 in both orders",
+    "canonical": {
+      "axis_rule": "outlets",
+      "min_angle_deg": 15.0,
+      "x_axis_from_all_cases": {
+        "outlets": 634
+      },
+      "fallback_cases": []
+    }
+  },
+  "provenance": {
+    "package_version": "0.1.0",
+    "git_commit": "000e884c4d406559c6cdc260d43e4ee1f5fb6835",
+    "git_dirty": false,
+    "created_utc": "2026-11-30T22:59:36+00:00",
+    "host": "ahl03",
+    "python": "3.11.15",
+    "numpy": "2.2.6",
+    "torch": "2.7.0+cu126"
+  }
+}
