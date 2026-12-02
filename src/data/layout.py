@@ -88,6 +88,11 @@ DIRECTIONAL_FEATURES_FILE = "directional_features.npy"
 DIRECTIONAL_METADATA_FILE = "directional.json"
 DIRECTIONS_VERSION = 2  # 2: local diameter reaches the boundary layer (patch 1 with --diameter-only)
 
+# WSS stage (``aneug wss``, after the geometry stage; reads the raw wall_data.pt).
+WSS_FILE = "wss.npy"              # in wall/: (T, M, 3) float32, Pa, wall mesh node order
+WSS_METADATA_FILE = "wss.json"    # in wall/: written last, marks the stage complete
+WSS_VERSION = 1
+
 COORDINATE_FIELDS = ("x_coordinate", "y_coordinate", "z_coordinate")
 COORDINATE_CHANNELS = ("x", "y", "z")
 SOLUTION_FIELDS = ("x_velocity", "y_velocity", "z_velocity", "absolute_pressure")
@@ -140,5 +145,14 @@ def has_directions(case_dir: Path) -> bool:
     try:
         with open(case_dir / DIRECTIONAL_METADATA_FILE) as f:
             return json.load(f).get("directions_version") == DIRECTIONS_VERSION
+    except (OSError, ValueError):
+        return False
+
+
+def has_wss(case_dir: Path) -> bool:
+    """True if ``aneug wss`` finished for ``case_dir`` with the current version."""
+    try:
+        with open(case_dir / WALL_SUBDIR / WSS_METADATA_FILE) as f:
+            return json.load(f).get("wss_version") == WSS_VERSION
     except (OSError, ValueError):
         return False

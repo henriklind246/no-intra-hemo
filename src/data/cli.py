@@ -21,6 +21,11 @@ Commands:
              local diameter) and the inlet normal from the processed files of
              cases with geometry features (no raw files needed); --all means
              every such case. Failures go to _failures/directions/
+    wss      copy the solver's wall shear stress (raw wall_data.pt) of cases
+             with geometry features into wall/wss.npy, matched to the wall
+             mesh nodes, and check the blood viscosity law against the raw
+             blood_data.pt; --all means every such case. Needs the raw files.
+             Failures go to _failures/wss/
     index    write index.csv and report complete, failed, incomplete and
              not-yet-processed cases
     split    split the processed cases into train/val/test by geometry
@@ -57,7 +62,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import convert, directions, geometry, layout, manifest, normalize, outlets, processed, raw, splits
+from . import convert, directions, geometry, layout, manifest, normalize, outlets, processed, raw, splits, wss
 
 log = logging.getLogger("aneug")
 
@@ -220,6 +225,36 @@ def cmd_directions(args) -> int:
         counts[res.status] += 1
         log.info("[%d/%d] %s %s%s", i, len(ids), cid, res.status,
                  f" in {res.seconds:.1f}s" if res.status == "computed" else "")
+    log.info("done: %s", counts)
+    return 1 if counts["failed"] else 0
+
+
+def cmd_wss(args) -> int:
+    raw_dir, out_dir = _paths(args)
+    if args.all and not args.cases_file:
+        args.cases = [c for c in processed.list_cases(out_dir) if layout.has_geometry(out_dir / c)]
+        args.all = False
+    ids = _select_cases(args, raw_dir)
+    log.info("solver wall shear stress for %d case(s) in %s", len(ids), out_dir)
+    counts = {"computed": 0, "skipped": 0, "failed": 0}
+    for i, cid in enumerate(ids, 1):
+        try:
+            res = wss.wss_case(out_dir / cid, raw_dir / cid, overwrite=args.overwrite,
+                               check_viscosity=not args.no_viscosity_check)
+        except Exception as exc:
+            counts["failed"] += 1
+            path = wss.record_failure(out_dir, cid, exc)
+            log.error("[%d/%d] %s FAILED: %s: %s (details: %s)", i, len(ids), cid, type(exc).__name__, exc, path)
+            if args.fail_fast:
+                break
+            continue
+        wss.clear_failure(out_dir, cid)
+        counts[res.status] += 1
+        extra = f" in {res.seconds:.1f}s, {res.warnings} warning(s)" if res.status == "computed" else ""
+        log.info("[%d/%d] %s %s%s", i, len(ids), cid, res.status, extra)
+    summary = wss.summarize(out_dir, ids)
+    if summary:
+        log.info("checks over these cases: %s", json.dumps(summary))
     log.info("done: %s", counts)
     return 1 if counts["failed"] else 0
 
@@ -399,6 +434,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "version), keeping the other channels: much faster")
     s.add_argument("--fail-fast", action="store_true", help="stop at the first failing case")
     s.set_defaults(func=cmd_directions)
+
+    s = sub.add_parser("wss", parents=[common, select],
+                       help="copy the solver's wall shear stress (raw wall_data.pt) into processed cases")
+    s.add_argument("--overwrite", action="store_true", help="redo cases that already have it")
+    s.add_argument("--no-viscosity-check", action="store_true",
+                   help="skip comparing the solver's viscosity with the Carreau law (reads blood_data.pt)")
+    s.add_argument("--fail-fast", action="store_true", help="stop at the first failing case")
+    s.set_defaults(func=cmd_wss)
 
     s = sub.add_parser("split", parents=[common], help="train/val/test split by geometry")
     s.add_argument("--name", default="default", help="split name (file splits/<name>.json)")

@@ -14,6 +14,10 @@ Commands:
     plot-analysis
               figures of an analyze output: ``plot-analysis analysis/a_vs_b``
               (needs matplotlib)
+    wss       wall shear stress derived from the predicted velocity, against the
+              solver's (needs `aneug wss`), with the metrics of the published WSS
+              surrogates: ``wss runs/a [runs/b ...] --part val``; ``--floor-only``
+              scores only the post-processing on the CFD velocity (CPU, no model)
 
 Exit status: 0 when done, 75 when the run was interrupted (SIGTERM, Ctrl-C)
 and can be resumed, 1 on errors.
@@ -82,6 +86,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("plot-analysis", help="figures of an analyze output directory (needs matplotlib)")
     s.add_argument("out_dir")
+
+    s = sub.add_parser("wss", help="WSS from the predicted velocity vs the solver's WSS (literature metrics)")
+    s.add_argument("run_dirs", nargs="+", help="run directories (the first gives the split and data root)")
+    s.add_argument("--out", help="output directory (default: analysis/wss_<part>_<run names>)")
+    s.add_argument("--part", default="val", choices=["train", "val", "test"])
+    s.add_argument("--checkpoint", default="best")
+    s.add_argument("--snapshot-stride", type=int, default=4,
+                   help="every n-th snapshot, evenly over the cycle (default 4: 20 of 80; one run on the 63 "
+                        "validation cases takes about 15 min on an A100)")
+    s.add_argument("--cases", nargs="+", help="case ids (default: every case of --part)")
+    s.add_argument("--max-cases", type=int, help="only the first n cases")
+    s.add_argument("--k", type=int, default=32, help="volume points per wall-gradient stencil (default 32)")
+    s.add_argument("--newtonian", type=float, metavar="MU",
+                   help="constant viscosity in Pa s instead of the Carreau law of the CFD")
+    s.add_argument("--floor-only", action="store_true",
+                   help="only the CFD velocity's WSS vs the solver's (checks the post-processing; no model)")
+    s.add_argument("--data-root", help="processed_data (default: the one the first run trained on)")
+    s.add_argument("--device", default="auto")
+    s.add_argument("--num-workers", type=int, default=4)
+    s.add_argument("--chunk", type=int, help="points per chunk (default: each run's eval_chunk)")
     return p
 
 
@@ -107,6 +131,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                              num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root,
                              predictions=not args.descriptors_only)
             log.info("wrote %s; figures: python -m src.train plot-analysis %s", out, out)
+            return 0
+        elif args.command == "wss":
+            from . import wss
+
+            runs = [Path(r) for r in args.run_dirs]
+            name = "floor" if args.floor_only else "_vs_".join(r.name for r in runs)
+            out = Path(args.out) if args.out else Path("analysis") / f"wss_{args.part}_{name}"
+            wss.evaluate_wss(runs, out, part=args.part, checkpoint=args.checkpoint,
+                             snapshot_stride=args.snapshot_stride, cases=args.cases, max_cases=args.max_cases,
+                             k=args.k, newtonian=args.newtonian, floor_only=args.floor_only, device=args.device,
+                             num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root)
+            log.info("wrote %s", out)
             return 0
         elif args.command == "plot-analysis":
             try:
