@@ -34,6 +34,12 @@ is not a volume average). ``summary`` averages the field metrics over all
 fields, and also reports per case (mean over its snapshots) the median and the
 worst cases, by score and by sac velocity error, and per snapshot index the
 mean over cases.
+
+``PairMetrics`` does the same for the source-target pair formulation, per
+(case, source, target) field instead of per (case, snapshot), and adds to the
+summary the means per lead (target - source mod T, in snapshots) and per
+source. For a rollout the "source" is the true snapshot the rollout started
+from, so the lead counts the snapshots since the last true field.
 """
 
 from __future__ import annotations
@@ -186,3 +192,59 @@ class FieldMetrics:
             w = csv.DictWriter(f, fieldnames=["case_id", "snapshot", "num_points", *METRICS, *SAC_METRICS])
             w.writeheader()
             w.writerows(rows)
+
+
+class PairMetrics(FieldMetrics):
+    """``FieldMetrics`` per (case, source, target) field, for the pair formulation."""
+
+    def __init__(self, case_ids: Sequence[str], target_scale: Sequence[float], num_snapshots: int):
+        super().__init__(case_ids, target_scale)
+        self.num_snapshots = num_snapshots
+
+    def update(self, pred: torch.Tensor, target: torch.Tensor, case: torch.Tensor, snapshots: torch.Tensor,
+               sac: Optional[torch.Tensor] = None, *, source: Optional[torch.Tensor] = None) -> None:
+        """As ``FieldMetrics.update``, with ``source`` (B,) the source snapshot of each item (for a rollout,
+        the true snapshot it started from)."""
+        if source is None:
+            raise ValueError("PairMetrics needs the source snapshot of each item")
+        scale = self.scale.to(pred.device)
+        sums = field_sums(pred, target, scale).cpu().numpy()
+        if sac is None:
+            sac_sums = np.full_like(sums, np.nan)
+        else:
+            sac_sums = field_sums(pred, target, scale, weight=sac[:, None, :]).cpu().numpy()
+        case, snapshots, source = case.cpu().numpy(), snapshots.cpu().numpy(), source.cpu().numpy()
+        for b in range(sums.shape[0]):
+            for j in range(sums.shape[1]):
+                acc = self._sums[(int(case[b]), int(source[b]), int(snapshots[b, j]))]
+                acc[0] += sums[b, j]
+                acc[1] += sac_sums[b, j]
+
+    def fields(self) -> List[dict]:
+        rows = []
+        for (c, s, t), sums in sorted(self._sums.items()):
+            rows.append({"case_id": self.case_ids[c], "source_snapshot": s, "snapshot": t,
+                         "lead": (t - s) % self.num_snapshots, "num_points": int(sums[0, 0]),
+                         **metrics_from_sums(sums[0]), **_sac_metrics(sums[0], sums[1])})
+        return rows
+
+    def summary(self, worst: int = 5) -> dict:
+        out = super().summary(worst)
+        rows = self.fields()
+        for key, name in (("lead", "per_lead"), ("source_snapshot", "per_source")):
+            groups = defaultdict(list)
+            for r in rows:
+                groups[r[key]].append(r)
+            out[name] = {int(k): {m: _nanmean([r[m] for r in rs]) for m in
+                                  ("velocity_rel_l2", "pressure_centered_rel_l2", "score", "sac_velocity_rel_l2")}
+                         for k, rs in sorted(groups.items())}
+        return out
+
+    def write_csv(self, path: Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["case_id", "source_snapshot", "snapshot", "lead", "num_points",
+                                              *METRICS, *SAC_METRICS])
+            w.writeheader()
+            w.writerows(self.fields())

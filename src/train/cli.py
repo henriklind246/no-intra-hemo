@@ -7,7 +7,10 @@ Commands:
     evaluate  full-field metrics of a run's checkpoint on a split part:
               ``evaluate runs/mlp_baseline --part test [--checkpoint best]``; with
               ``--rotations n [--reflections]`` also under n random rotations, with
-              the equivariance error
+              the equivariance error. Pair runs (pair_linearno): one step from
+              ``--sources`` (default: the run's pair_eval_sources) to every
+              ``--snapshot-stride``-th snapshot, or ``--rollout k``: autoregressive
+              in steps of k snapshots; both also score persistence
     analyze   diagnostics of one or two runs on whole validation cases (error by
               temporal frequency, region and scale, slices, geometry
               descriptors): ``analyze runs/a [runs/b] --out analysis/a_vs_b``
@@ -68,6 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reflections", action="store_true", help="half of the rotations also mirror the geometry")
     s.add_argument("--max-angle", type=float, default=180.0,
                    help="largest rotation angle in degrees (default 180: uniform over all rotations)")
+    s.add_argument("--sources", type=_snapshot_list,
+                   help="pair runs: source snapshots, comma-separated (default: the run's pair_eval_sources)")
+    s.add_argument("--rollout", type=int, default=0, metavar="K",
+                   help="pair runs: autoregressive rollout from each source in steps of K snapshots "
+                        "(default 0: one step from the true source)")
 
     s = sub.add_parser("analyze", help="error diagnostics of one or two runs on whole validation cases")
     s.add_argument("run_dirs", nargs="+", help="one or two run directories (the first picks the cases)")
@@ -83,6 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--device", default="auto")
     s.add_argument("--num-workers", type=int, default=4)
     s.add_argument("--chunk", type=int, help="points per chunk (default: each run's eval_chunk)")
+    s.add_argument("--pair-source", type=int,
+                   help="pair runs: predict every snapshot from the CFD field at this snapshot (default: the "
+                        "run's first pair_eval_source); that snapshot itself is the given field")
 
     s = sub.add_parser("plot-analysis", help="figures of an analyze output directory (needs matplotlib)")
     s.add_argument("out_dir")
@@ -106,7 +117,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--device", default="auto")
     s.add_argument("--num-workers", type=int, default=4)
     s.add_argument("--chunk", type=int, help="points per chunk (default: each run's eval_chunk)")
+    s.add_argument("--pair-source", type=int,
+                   help="pair runs: predict every snapshot from the CFD field at this snapshot (default: the "
+                        "run's first pair_eval_source); that snapshot itself is the given field")
     return p
+
+
+def _snapshot_list(text: str) -> List[int]:
+    try:
+        return [int(v) for v in text.split(",") if v.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated snapshot indices, not {text!r}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -129,7 +150,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             analysis.analyze(runs, out, cases=args.cases, num_cases=args.num_cases,
                              snapshot_stride=args.snapshot_stride, checkpoint=args.checkpoint, device=args.device,
                              num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root,
-                             predictions=not args.descriptors_only)
+                             predictions=not args.descriptors_only, pair_source=args.pair_source)
             log.info("wrote %s; figures: python -m src.train plot-analysis %s", out, out)
             return 0
         elif args.command == "wss":
@@ -141,7 +162,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             wss.evaluate_wss(runs, out, part=args.part, checkpoint=args.checkpoint,
                              snapshot_stride=args.snapshot_stride, cases=args.cases, max_cases=args.max_cases,
                              k=args.k, newtonian=args.newtonian, floor_only=args.floor_only, device=args.device,
-                             num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root)
+                             num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root,
+                             pair_source=args.pair_source)
             log.info("wrote %s", out)
             return 0
         elif args.command == "plot-analysis":
@@ -160,7 +182,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  snapshot_stride=args.snapshot_stride, max_cases=args.max_cases,
                                  data_root=args.data_root, device=args.device, num_workers=args.num_workers,
                                  chunk=args.chunk, rotations=args.rotations, rotation_seed=args.rotation_seed,
-                                 reflections=args.reflections, max_angle=args.max_angle)
+                                 reflections=args.reflections, max_angle=args.max_angle, sources=args.sources,
+                                 rollout=args.rollout)
             return 0
     except (FileExistsError, FileNotFoundError, ValueError) as exc:
         log.error("%s", exc)

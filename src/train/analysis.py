@@ -139,7 +139,8 @@ def select_cases(run_dirs: Sequence[Path], num: int) -> Dict[str, str]:
 
 
 class _Run:
-    def __init__(self, run_dir: Path, checkpoint: str, device: torch.device):
+    def __init__(self, run_dir: Path, checkpoint: str, device: torch.device, pair_source: Optional[int] = None):
+        from ..models import is_pair_model
         from .trainer import load_checkpoint
 
         self.dir = Path(run_dir)
@@ -152,6 +153,13 @@ class _Run:
         self.model.load_state_dict(ckpt["model"])
         self.model.eval()
         self.step = int(ckpt["step"])
+        # Pair runs predict every snapshot from the CFD field at one source snapshot.
+        self.pair = is_pair_model(ckpt["model_name"])
+        self.pair_source = None
+        if self.pair:
+            self.pair_source = self.cfg.eval_sources()[0] if pair_source is None else int(pair_source)
+            log.info("%s is a pair run: every snapshot is predicted from the CFD field at snapshot %d, which is "
+                     "itself given, not predicted", self.name, self.pair_source)
 
     def part_of(self, cid: str) -> str:
         for part in ("val", "test", "train"):
@@ -164,6 +172,9 @@ class _Run:
                 num_workers: int) -> np.ndarray:
         """(len(snapshots), N, 4) physical predictions: velocity in m/s, gauge pressure in Pa."""
         from .trainer import _fields, _predict
+
+        if self.pair:
+            return self._predict_pairs(root, cid, snapshots, device, chunk=chunk, num_workers=num_workers)
 
         ds = FullField(self.split, self.part_of(cid), root, self.norm, chunk=chunk, cases=[cid],
                        snapshots=list(snapshots))
@@ -178,6 +189,38 @@ class _Run:
         R = ds.case_rotation(0)
         if R is not None:  # canonical frame -> the case's own frame (u = R^T u')
             out[..., :3] = out[..., :3] @ R.astype(np.float32)
+        return out
+
+
+    def _predict_pairs(self, root: Path, cid: str, snapshots: Sequence[int], device: torch.device, *, chunk: int,
+                       num_workers: int) -> np.ndarray:
+        """``predict`` of a pair run: every snapshot from the CFD field at ``pair_source`` (one step), and the
+        source snapshot itself as that given field."""
+        from ..data.pairs import PairField, pair_valid
+        from .trainer import _fields, _predict_pair
+
+        src, mode = self.pair_source, self.cfg.pair_mode
+        targets = [t for t in snapshots if t != src]
+        bad = [t for t in targets if not pair_valid(src, t, mode)]
+        if bad:
+            raise ValueError(f"{self.name} was trained on {mode} pairs only: from source snapshot {src} it does "
+                             f"not predict snapshots {bad[:5]}; use --pair-source 0")
+        case = ProcessedCase(root / cid)
+        out = np.empty((len(snapshots), case.num_points, 4), dtype=np.float32)
+        index = {t: i for i, t in enumerate(snapshots)}
+        if src in index:
+            out[index[src]] = _truth(case, [src], self.norm.pressure_reference)[0]
+        if not targets:
+            return out
+        ds = PairField(self.split, self.part_of(cid), root, self.norm, pairs=[(src, t) for t in targets],
+                       chunk=chunk, cases=[cid])
+        R = ds.case_rotation(0)
+        for field in _fields(ds, device, num_workers):
+            preds = _predict_pair(self.model, field, device, self.cfg.amp)
+            full = self.norm.physical(torch.cat([p[0, 0] for p in preds], dim=0).cpu().numpy())
+            if R is not None:  # canonical frame -> the case's own frame (u = R^T u')
+                full[..., :3] = full[..., :3] @ R.astype(np.float32)
+            out[index[int(field[0]["snapshots"][0])]] = full
         return out
 
 
@@ -519,7 +562,8 @@ def _pooled(rows: List[dict], by: Sequence[str], sums: Dict[str, tuple]) -> List
 
 def analyze(run_dirs: Sequence[Path], out_dir: Path, *, cases: Optional[Sequence[str]] = None, num_cases: int = 15,
             snapshot_stride: int = 2, checkpoint: str = "best", device: str = "auto", num_workers: int = 4,
-            chunk: Optional[int] = None, data_root: Optional[str] = None, predictions: bool = True) -> dict:
+            chunk: Optional[int] = None, data_root: Optional[str] = None, predictions: bool = True,
+            pair_source: Optional[int] = None) -> dict:
     from .trainer import resolve_device
 
     run_dirs = [Path(r) for r in run_dirs]
@@ -557,8 +601,9 @@ def analyze(run_dirs: Sequence[Path], out_dir: Path, *, cases: Optional[Sequence
 
     picked = {c: "given" for c in cases} if cases else select_cases(run_dirs, num_cases)
     summary["cases"] = picked
-    runs = [_Run(r, checkpoint, dev) for r in run_dirs]
+    runs = [_Run(r, checkpoint, dev, pair_source) for r in run_dirs]
     summary["steps"] = {run.name: run.step for run in runs}
+    summary["pair_sources"] = {run.name: run.pair_source for run in runs if run.pair}
     if len({run.name for run in runs}) != len(runs):
         raise ValueError("the two runs have the same directory name")
     T = ProcessedCase(root / next(iter(picked))).num_snapshots

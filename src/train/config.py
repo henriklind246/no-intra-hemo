@@ -25,7 +25,7 @@ class TrainConfig:
     data_root: Optional[str] = None  # processed_data; default: $ANEUG_ROOT/processed_data
     split: str = "splits/default.json"
     normalization: Optional[str] = None  # default: next to the split
-    # --- model (mlp or linearno; width/depth/activation/time_harmonics are shared) ---
+    # --- model (mlp, linearno or pair_linearno; width/depth/activation/time_harmonics are shared) ---
     model: str = "mlp"
     width: int = 256
     depth: int = 6
@@ -40,8 +40,21 @@ class TrainConfig:
     geometry_injection: bool = True  # early FiLM geometry memory injection
     injection_blocks: Optional[int] = None  # inject after the first n blocks; default: half of depth
     checkpoint_blocks: bool = True
+    # --- source-target pair formulation (model pair_linearno; see src/data/pairs.py) ---
+    # Training pairs of each case's snapshots: forward = every t_t > t_s (T (T - 1) / 2, 3160 for T = 80),
+    # all = every t_t != t_s (across the end of the periodic cycle too).
+    pair_mode: str = "forward"
+    residual: bool = True  # predict target = source + change
+    # Validation: from these source snapshots (comma-separated) to every validation snapshot.
+    pair_eval_sources: str = "0"
+    # Lead-time curriculum, as in the heat-conduction project (src/data/pairs.py, CurriculumSampler): over
+    # the first curriculum_steps steps, in curriculum_stages equal stages, stage s draws only pairs whose
+    # lead is at most (s + 1) / curriculum_stages of the largest; then every pair. 0 = no curriculum.
+    curriculum_steps: int = 0
+    curriculum_stages: int = 25
+    curriculum_by: str = "lead"  # lead: t_t - t_s (mod T); cycle_distance: min(lead, T - lead)
     # --- training data ---
-    points: int = 32768  # points per (case, snapshot) item
+    points: int = 32768  # points per (case, snapshot) item (pair models: per (case, source, target) item)
     batch_size: int = 8  # items per step
     snapshots_per_item: int = 1
     num_workers: int = 8
@@ -84,8 +97,28 @@ class TrainConfig:
             raise ValueError(f"loss must be mse or huber, not {self.loss!r}")
         if self.scheduler not in ("warmup_cosine", "onecycle"):
             raise ValueError(f"scheduler must be warmup_cosine or onecycle, not {self.scheduler!r}")
-        if self.model not in ("mlp", "linearno"):
-            raise ValueError(f"model must be mlp or linearno, not {self.model!r}")
+        if self.model not in ("mlp", "linearno", "pair_linearno"):
+            raise ValueError(f"model must be mlp, linearno or pair_linearno, not {self.model!r}")
+        if self.pair_mode not in ("forward", "all"):
+            raise ValueError(f"pair_mode must be forward or all, not {self.pair_mode!r}")
+        try:
+            sources = self.eval_sources()
+        except ValueError:
+            sources = []
+        if not sources or min(sources) < 0:
+            raise ValueError(f"pair_eval_sources must be comma-separated snapshot indices, not "
+                             f"{self.pair_eval_sources!r}")
+        if self.curriculum_by not in ("lead", "cycle_distance"):
+            raise ValueError(f"curriculum_by must be lead or cycle_distance, not {self.curriculum_by!r}")
+        if self.curriculum_steps < 0:
+            raise ValueError("curriculum_steps must be at least 0 (0: no curriculum)")
+        if self.curriculum_steps:
+            if not self.pair:
+                raise ValueError("the lead-time curriculum is for pair models (pair_linearno) only")
+            if not 1 <= self.curriculum_stages <= self.curriculum_steps:
+                raise ValueError("curriculum_stages must be between 1 and curriculum_steps")
+            if self.snapshots_per_item != 1:
+                raise ValueError("the curriculum draws one target per item: use snapshots_per_item 1")
         if self.augment not in ("none", "rotation", "rotation_reflection"):
             raise ValueError(f"augment must be none, rotation or rotation_reflection, not {self.augment!r}")
         if not 0 < self.augment_max_angle <= 180:
@@ -101,12 +134,20 @@ class TrainConfig:
     def run_dir(self) -> Path:
         return Path(self.out_dir) / self.name
 
+    @property
+    def pair(self) -> bool:
+        """Whether the model is of the source-target pair formulation."""
+        return self.model == "pair_linearno"
+
     def model_config(self) -> dict:
-        if self.model == "linearno":
-            return dict(n_hidden=self.width, n_layers=self.depth, n_head=self.heads, mlp_ratio=self.mlp_ratio,
-                        key_ratio=self.key_ratio, act=self.activation, dropout=self.dropout,
-                        time_harmonics=self.time_harmonics, geometry_injection=self.geometry_injection,
-                        injection_blocks=self.injection_blocks, checkpoint_blocks=self.checkpoint_blocks)
+        if self.model in ("linearno", "pair_linearno"):
+            d = dict(n_hidden=self.width, n_layers=self.depth, n_head=self.heads, mlp_ratio=self.mlp_ratio,
+                     key_ratio=self.key_ratio, act=self.activation, dropout=self.dropout,
+                     time_harmonics=self.time_harmonics, geometry_injection=self.geometry_injection,
+                     injection_blocks=self.injection_blocks, checkpoint_blocks=self.checkpoint_blocks)
+            if self.pair:
+                d["residual"] = self.residual
+            return d
         return dict(width=self.width, depth=self.depth, activation=self.activation,
                     time_harmonics=self.time_harmonics, fourier_features=self.fourier_features,
                     fourier_scale=self.fourier_scale, fourier_seed=self.seed)
@@ -114,6 +155,10 @@ class TrainConfig:
     def eval_snapshots(self, num_snapshots: int) -> List[int]:
         return list(range(self.eval_snapshot_offset % self.eval_snapshot_stride, num_snapshots,
                           self.eval_snapshot_stride))
+
+    def eval_sources(self) -> List[int]:
+        """The source snapshots of the pair formulation's validation, from ``pair_eval_sources``."""
+        return [int(v) for v in str(self.pair_eval_sources).split(",") if v.strip()]
 
     def to_dict(self) -> dict:
         return asdict(self)

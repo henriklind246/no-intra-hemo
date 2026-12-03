@@ -296,7 +296,11 @@ def evaluate_wss(run_dirs: Sequence[Path], out_dir: Path, *, part: str = "val", 
                  snapshot_stride: int = 4, cases: Optional[Sequence[str]] = None, max_cases: Optional[int] = None,
                  k: int = DEFAULT_K, newtonian: Optional[float] = None, floor_only: bool = False,
                  device: str = "auto", num_workers: int = 4, chunk: Optional[int] = None,
-                 data_root: Optional[str] = None) -> dict:
+                 data_root: Optional[str] = None, pair_source: Optional[int] = None) -> dict:
+    """WSS of each run's predicted velocity against the solver's and the CFD velocity's (see the module
+    docstring); writes snapshots.csv, cases.csv, stencils.csv and summary.json to ``out_dir``. Pair runs
+    predict every snapshot from the CFD field at ``pair_source`` (default: the run's first validation
+    source), and that snapshot is the given CFD field."""
     run_dirs = [Path(r) for r in run_dirs]
     if not run_dirs:
         raise ValueError("give at least one run directory")
@@ -321,7 +325,7 @@ def evaluate_wss(run_dirs: Sequence[Path], out_dir: Path, *, part: str = "val", 
         from .trainer import resolve_device
 
         dev = resolve_device(device)
-        runs = [_Run(r, checkpoint, dev) for r in run_dirs]
+        runs = [_Run(r, checkpoint, dev, pair_source) for r in run_dirs]
         if len({r.name for r in runs}) != len(runs):
             raise ValueError("two runs have the same directory name")
     T = ProcessedCase(root / ids[0]).num_snapshots
@@ -332,6 +336,7 @@ def evaluate_wss(run_dirs: Sequence[Path], out_dir: Path, *, part: str = "val", 
                "snapshot_stride": snapshot_stride, "snapshots": len(snaps), "stencil_k": k,
                "viscosity": {"newtonian_pa_s": newtonian} if newtonian is not None else {"carreau": CARREAU_BLOOD},
                "steps": {r.name: r.step for r in runs}, "literature_percent": LITERATURE,
+               "pair_sources": {r.name: r.pair_source for r in runs if r.pair},
                "provenance": provenance()}
     t0 = time.time()
     snap_rows, rows, case_info = [], [], []

@@ -346,7 +346,8 @@ same result as one pass over all points.
 
 Every model follows the same interface,
 `forward(inputs (B, K, 8), flow_split (B, 2), time (B, s)) -> (B, s, K, 4)`,
-so others can be added to `src.models` and trained with the same loop.
+so others can be added to `src.models` and trained with the same loop
+(pair models, below, also take a source field and its time).
 
 **Training.** A step is `batch_size` (case, snapshot) items of `points`
 random points each, from `SampledPoints` with an `EpochSampler`: 8 x 32768
@@ -591,6 +592,126 @@ is predicting full fields: by default every 4th snapshot (20 per cycle),
 63 cases x 20 = 1260 fields, about 15 minutes for one run. Run one run per
 job; every file is rewritten after each case, so a job that does hit the
 limit keeps the cases it finished (`complete` in summary.json).
+
+**Source-target pair formulation** (`pair_linearno`,
+[src/models/pair_linearno.py](src/models/pair_linearno.py),
+[src/data/pairs.py](src/data/pairs.py),
+[configs/pair_linearno.json](configs/pair_linearno.json)). A second
+formulation next to the direct one: instead of the field at a time from the
+geometry alone, the operator predicts the field at a target snapshot from
+the field at a source snapshot of the same case,
+
+    G(geometry, flow split, u_s, p_s, t_s, t_t)(x) -> u_t(x), p_t(x),   u_t = u_s + delta_u, p_t = p_s + delta_p
+
+trained all-to-all on every pair of each training case's snapshots, as in
+Poseidon's all2all training (Herde et al., 2024).
+
+- **Pairs** (`--pair-mode`): `forward` (default), every t_t > t_s,
+  80 x 79 / 2 = 3160 per case; `all`, every t_t != t_s (6320 per case),
+  where a pair with t_t < t_s is the prediction forward across the end of
+  the periodic cycle. No identity pairs, since with the residual output they
+  only teach the model to output zero. Each training item is one (case,
+  source, target) with `points` random points, at the same points in both
+  snapshots (`SampledPairs`, an epoch = every pair of every case once).
+  `--snapshots-per-item n` gives n targets of the same source per item.
+- **Model:** the LinearNO above, with the normalized source field (u, v, w,
+  p) added to the lifting MLP's input, and the condition vector built from
+  the flow split and harmonics of the target phase, the source phase and
+  the lead (t_t - t_s mod 1). The absolute phases stay in, not only the
+  lead, because the inflow waveform depends on time: the same lead from
+  systole and from diastole are different maps. The FiLM geometry encoder
+  sees only the geometry. Residual output (`--no-residual` to predict the
+  target directly): the source is added back in float32, so a network that
+  outputs zero predicts persistence. 4.60M parameters (LinearNO 4.59M).
+  The heat-conduction project (no-tps-ihcp) predicts the target directly,
+  with the source only as an input channel: that is `--no-residual` here.
+  The two are equally expressive (the network sees the source either way);
+  the residual starts from persistence and makes the output the change,
+  which helps where the change is small (short leads, slow phases of the
+  cycle) and matters little across systole, where the change is as large
+  as the field.
+- **Validation** (picks best.pt): from source snapshot 0
+  (`--pair-eval-sources`, comma-separated) to the usual validation
+  snapshots (2, 12, ..., 72), full fields: the same cost as the direct
+  model's validation, with the same score.
+- **Lead-time curriculum** (optional, `--curriculum-steps N`;
+  [configs/pair_linearno_curriculum.json](configs/pair_linearno_curriculum.json)),
+  as in the heat-conduction project: the pairs are ranked by lead, and over
+  the first N steps, in `--curriculum-stages` (25) equal stages, stage s
+  draws only pairs with lead <= (s + 1) / 25 of the largest (79 snapshots):
+  leads 1-3 first, then up to 6, 9, ..., and after N steps every pair. All
+  cases are in every stage. The heat project grew the lead once per epoch
+  over its first 25 of 41 epochs (about half its optimizer steps); here an
+  epoch of all pairs is longer than a whole run, so the stages are counted
+  in steps, and the config spends half the run (25000 of 50000 steps) in
+  the curriculum. `train.log` shows the largest lead drawn (`max lead`).
+  Validation always covers every lead. `--curriculum-by cycle_distance`
+  ranks by min(lead, 80 - lead) instead: the cycle is periodic, so lead 79
+  (0 -> 79) ends one snapshot before the source's phase, which is close to
+  it, unlike in heat conduction where a longer lead is always harder.
+- **Everything else as for LinearNO:** loss, optimizer, schedule,
+  augmentation (the source velocity is rotated with the target's), exact
+  resumption (also within the curriculum).
+
+Evaluation of a pair run (`evaluate` picks this from its config):
+
+| | |
+|---|---|
+| `evaluate runs/pair_linearno --part val` | one step from each source (default: the run's, i.e. snapshot 0) to every `--snapshot-stride`-th snapshot -> `eval_val_best.json/.csv` |
+| `--sources 0,20,40,60` | other sources -> `eval_<part>_<ckpt>_src0-20-40-60` |
+| `--rollout 5` | autoregressive: from each source, steps of 5 snapshots, each from the previous prediction -> `eval_<part>_<ckpt>_rollout5_src0` |
+
+The CSV has one row per (case, source, target) with `source_snapshot`,
+`snapshot` and `lead` (target - source mod 80; for a rollout, since its
+true start); the JSON adds `per_lead` and `per_source` means and
+`persistence`, the same metrics for predicting each target as its source,
+the trivial reference a pair model has to beat (it shows how much of each
+target the source alone already explains). `analyze` and `wss` work on pair runs too: every snapshot is
+predicted from the CFD field at `--pair-source` (default: the run's first
+validation source, 0); that snapshot itself is the given CFD field, so it
+is exact (1 of the 20 snapshots of `wss`; choose a source outside the
+evaluated snapshots, e.g. `--pair-source 2` for an `all`-mode run, to
+avoid it). A `forward`-mode run predicts only snapshots after its source,
+so it needs source 0 there.
+
+Comparing with the direct LinearNO: the pair model is given a true field
+of the case, so it solves an easier problem. From source 0 to all other
+snapshots it is the "known initial state" surrogate; its `per_lead` shows
+how the error grows with the lead, and the rollout shows how errors
+accumulate. Same targets: `evaluate` both at the same stride (the pair run
+leaves out its source snapshot).
+
+```bash
+scripts/msi/submit_train.sh train --config configs/pair_linearno.json
+```
+
+```bash
+scripts/msi/submit_train.sh train --config configs/pair_linearno_curriculum.json
+```
+
+```bash
+scripts/msi/submit_train.sh evaluate runs/pair_linearno --part val --snapshot-stride 4
+```
+
+```bash
+EVAL_TIME=01:00:00 scripts/msi/submit_train.sh evaluate runs/pair_linearno --part val --snapshot-stride 4 --sources 0,20,40,60
+```
+
+```bash
+scripts/msi/submit_train.sh evaluate runs/pair_linearno --part val --rollout 4
+```
+
+```bash
+scripts/msi/submit_train.sh wss runs/pair_linearno --part val
+```
+
+Evaluation time goes with the number of fields, about 0.7 s each on an
+A100 (the `wss` timing): from source 0 at stride 4, 63 x 19 = 1197 fields,
+about 15 minutes; the four sources above give 63 x 46 = 2898 fields
+(forward mode: fewer targets after later sources), hence the hour; the
+rollout in steps of 4, 63 x 19 fields. Each pair item reads two snapshots instead of one, so if `train.log` shows
+a high data wait, give the job more CPUs and workers (`TRAIN_CPUS=16`,
+`--num-workers 12`).
 
 **Run directory** `runs/<name>/`: `config.json`, copies of the split and
 normalization, `metrics.jsonl`, `train.log`, `last.pt`, `best.pt`,
