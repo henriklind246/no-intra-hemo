@@ -713,6 +713,93 @@ rollout in steps of 4, 63 x 19 fields. Each pair item reads two snapshots instea
 a high data wait, give the job more CPUs and workers (`TRAIN_CPUS=16`,
 `--num-workers 12`).
 
+**Streamline figures in ParaView** (`paraview`, `paraview-cases`,
+[src/train/paraview.py](src/train/paraview.py)). Writes one case's CFD
+field and the predicted fields of one or more runs, at a few snapshots, as
+files for ParaView. The rendering itself is done in ParaView. Every field
+uses the same points, cells and seeds, so the panels differ only in the
+velocity.
+
+1. Choose a case and snapshots. `paraview-cases` ranks every (case,
+   snapshot) of two runs' existing `eval_<part>_best.csv` by how much the
+   second run lowers the sac velocity error below the first (pair runs:
+   rows from their source, default 0). It needs no GPU and runs in seconds
+   in an interactive session. It writes
+   `analysis/paraview/cases_<part>_<run1>_vs_<run2>.csv` and prints the
+   top rows and the rows of any `--case`:
+
+   ```bash
+   conda activate tps && python -m src.train paraview-cases runs/linearno runs/pair_linearno --labels baseline,pair --case stable_4361
+   ```
+
+2. Export (an evaluation job; the first export of a case also builds its
+   mesh, so give it an hour). To check the errors of more snapshots
+   first, add `--errors-only`, which skips the mesh and the ParaView
+   files:
+
+   ```bash
+   EVAL_TIME=01:00:00 scripts/msi/submit_train.sh paraview runs/linearno runs/pair_linearno --case stable_4361 --snapshots 12,16,40 --labels baseline,pair
+   ```
+
+3. Check `analysis/paraview/stable_4361/summary.json` before drawing.
+   `unseen` must be true (the case is in no run's training part). Then
+   compare `errors.csv` (below) with the panels. In `mesh`, look at
+   `volume_fraction` and `points_in_no_tetrahedron_off_wall` (see *The
+   mesh*).
+
+Files in `analysis/paraview/<case>/`:
+
+| file | contents |
+|---|---|
+| `volume_t012.vtu` | one per snapshot: points (m), tetrahedra, point data `velocity_cfd`, `velocity_<label>` (m/s), `velocity_error_<label>` (\|u_pred - u_cfd\|), `pressure_cfd`, `pressure_<label>` (gauge Pa), `velocity_cfd_t000` (the CFD field a pair run is given), `sac` (0/1), `wall_distance` (m) |
+| `volume.pvd` | the snapshots as one time series (time = snapshot index) |
+| `wall.vtp` | the wall mesh with `node_type` (0 wall, 1 sac, 2 inlet, 3 and 4 outlets) and `sac` |
+| `seeds.vtp`, `seeds.csv` | streamline seeds: 40 spread over the sac interior (`region` 0) and 20 across the neck (`region` 1), at least 0.2 mm from the wall (`--sac-seeds`, `--neck-seeds`, `--seed-min-wall-mm`, `--neck-band-mm`) |
+| `errors.csv` | per label and snapshot, the evaluation's metrics of that field (the same numbers as `evaluate`): `sac_velocity_rel_l2` (the sac-only relative L2 velocity error), `velocity_rel_l2`, MAE, `sac_velocity_error_share`; for pair runs also `persistence_src0`, the given snapshot 0 used as the prediction. It shows how much of the target the given field alone explains |
+| `summary.json` | runs and checkpoint steps, the case's split part per run (`unseen`), the errors, mesh and seed checks |
+| `mesh.npz` | the tetrahedra; a rerun on the same case (other snapshots) reuses them |
+
+The seeds depend only on the geometry: they are the same for every
+snapshot and every field. The neck is the points within 0.5 mm of the
+other side of the sac region's boundary (`ProcessedCase.sac_mask`, as in
+the `sac_` metrics). A point counts only if it reaches that side without
+passing through a wall, so a neighbouring artery behind the sac wall
+gets no seeds. The seeds are picked by farthest-point sampling, which is
+deterministic.
+
+In ParaView, use one Stream Tracer With Custom Source per field: input the
+volume, seed source `seeds.vtp`, vectors `velocity_cfd` or
+`velocity_<label>`, integration direction both. All the tracers share one
+volume reader and one seed source.
+
+**The mesh.** The processed cases have the CFD's volume points but not its
+cells, and a stream tracer needs cells. The points are triangulated (3D
+Delaunay) and every tetrahedron outside the fluid is removed
+([src/data/tetmesh.py](src/data/tetmesh.py)). A tetrahedron is removed if:
+
+- one of its edges passes through a wall triangle or has its midpoint
+  outside the wall (these are the tests the geodesic graph uses);
+- its centroid is outside the wall;
+- it is flat.
+
+Without this step Delaunay fills the convex hull: the bifurcation crotch,
+the space between branches, and the gap where a sac touches its parent
+artery. Streamlines would then jump between vessels there. Each point
+keeps its CFD (or predicted) value, and ParaView interpolates linearly
+within a tetrahedron.
+
+Delaunay does not follow the wall exactly where two walls are closer than
+the wall nodes' spacing. Thin slivers next to those walls are then lost
+with the bridging tetrahedra. In the test, two tubes 0.2 mm apart lose
+0.6% of their volume, and no tetrahedron joins them. `volume_fraction` is
+the share of the volume inside the wall mesh (rims closed) that the kept
+tetrahedra fill. `points_in_no_tetrahedron_off_wall` counts interior
+points that lost all their cells. If it is not near 0, open the volume
+with Extract Surface in ParaView and look for holes; streamlines stop at
+holes. If many points on the wall lose their cells,
+`--wall-tolerance-mm 0.005` lets a point lie that far outside the wall
+mesh.
+
 **Run directory** `runs/<name>/`: `config.json`, copies of the split and
 normalization, `metrics.jsonl`, `train.log`, `last.pt`, `best.pt`,
 `status.json`, and `eval_<part>_<checkpoint>.json/.csv` from `evaluate`.

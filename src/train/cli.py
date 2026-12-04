@@ -21,6 +21,13 @@ Commands:
               solver's (needs `aneug wss`), with the metrics of the published WSS
               surrogates: ``wss runs/a [runs/b ...] --part val``; ``--floor-only``
               scores only the post-processing on the CFD velocity (CPU, no model)
+    paraview  one case's CFD and predicted fields at a few snapshots on one tetrahedral
+              mesh of its points (.vtu), with the wall, streamline seeds and the sac
+              errors, for figures in ParaView: ``paraview runs/a runs/b --case stable_4361
+              --snapshots 12,16,40``
+    paraview-cases
+              (case, snapshot) ranked by how much a second run lowers the sac velocity
+              error below a first, from their evaluation CSVs: ``paraview-cases runs/a runs/b``
 
 Exit status: 0 when done, 75 when the run was interrupted (SIGTERM, Ctrl-C)
 and can be resumed, 1 on errors.
@@ -120,6 +127,46 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--pair-source", type=int,
                    help="pair runs: predict every snapshot from the CFD field at this snapshot (default: the "
                         "run's first pair_eval_source); that snapshot itself is the given field")
+
+    s = sub.add_parser("paraview", help="CFD and predicted volume fields of one case as .vtu files for ParaView")
+    s.add_argument("run_dirs", nargs="+", help="run directories, one panel each (the first gives the data root)")
+    s.add_argument("--case", required=True, help="case id, e.g. stable_4361")
+    s.add_argument("--snapshots", type=_snapshot_list, default=[12],
+                   help="snapshots, comma-separated (default 12, peak inflow)")
+    s.add_argument("--labels", type=lambda t: [v.strip() for v in t.split(",")],
+                   help="names of the runs in the files, comma-separated (default: the run directory names)")
+    s.add_argument("--out", help="output directory (default: analysis/paraview/<case>)")
+    s.add_argument("--errors-only", action="store_true",
+                   help="only errors.csv and summary.json (no mesh, no ParaView files)")
+    s.add_argument("--sac-seeds", type=int, default=40, help="streamline seeds in the sac (default 40)")
+    s.add_argument("--neck-seeds", type=int, default=20, help="streamline seeds across the neck (default 20)")
+    s.add_argument("--neck-band-mm", type=float, default=0.5,
+                   help="the neck: points this close to the other side of the sac boundary (default 0.5)")
+    s.add_argument("--seed-min-wall-mm", type=float, default=0.2,
+                   help="seeds at least this far from the wall (default 0.2)")
+    s.add_argument("--wall-tolerance-mm", type=float,
+                   help="mesh: wall crossings this close to an edge's end do not count (default 1e-4 mm); raise "
+                        "it if summary.json reports many points in no tetrahedron")
+    s.add_argument("--checkpoint", default="best")
+    s.add_argument("--data-root", help="processed_data (default: the one the first run trained on)")
+    s.add_argument("--device", default="auto")
+    s.add_argument("--num-workers", type=int, default=4)
+    s.add_argument("--chunk", type=int, help="points per chunk (default: each run's eval_chunk)")
+    s.add_argument("--pair-source", type=int,
+                   help="pair runs: predict from the CFD field at this snapshot (default: the run's first "
+                        "pair_eval_source)")
+
+    s = sub.add_parser("paraview-cases", help="rank (case, snapshot) by a second run's sac improvement over a first")
+    s.add_argument("run_dirs", nargs=2, help="the baseline run and the run that should improve on it")
+    s.add_argument("--part", default="val", choices=["train", "val", "test"])
+    s.add_argument("--checkpoint", default="best")
+    s.add_argument("--snapshots", type=_snapshot_list, help="only these snapshots, comma-separated")
+    s.add_argument("--labels", type=lambda t: [v.strip() for v in t.split(",")])
+    s.add_argument("--metric", default="sac_velocity_rel_l2", help="column to compare (default sac_velocity_rel_l2)")
+    s.add_argument("--pair-source", type=int, help="pair runs: rows from this source (default: the run's first)")
+    s.add_argument("--top", type=int, default=20, help="rows to print (default 20)")
+    s.add_argument("--case", nargs="+", help="also print these cases' rows")
+    s.add_argument("--out", help="CSV of every row (default: analysis/paraview/cases_<part>_<run1>_vs_<run2>.csv)")
     return p
 
 
@@ -164,6 +211,34 @@ def main(argv: Optional[List[str]] = None) -> int:
                              k=args.k, newtonian=args.newtonian, floor_only=args.floor_only, device=args.device,
                              num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root,
                              pair_source=args.pair_source)
+            log.info("wrote %s", out)
+            return 0
+        elif args.command == "paraview":
+            from . import paraview
+            from ..data.geometry import CROSS_TOL
+
+            out = Path(args.out) if args.out else Path("analysis") / "paraview" / args.case
+            tol = CROSS_TOL if args.wall_tolerance_mm is None else 1e-3 * args.wall_tolerance_mm
+            paraview.export_case([Path(r) for r in args.run_dirs], out, case_id=args.case, snapshots=args.snapshots,
+                                 labels=args.labels, checkpoint=args.checkpoint, device=args.device,
+                                 num_workers=args.num_workers, chunk=args.chunk, data_root=args.data_root,
+                                 pair_source=args.pair_source, errors_only=args.errors_only,
+                                 sac_seeds=args.sac_seeds, neck_seeds=args.neck_seeds,
+                                 neck_band=1e-3 * args.neck_band_mm, seed_min_wall=1e-3 * args.seed_min_wall_mm,
+                                 end_tolerance=tol)
+            log.info("wrote %s", out)
+            return 0
+        elif args.command == "paraview-cases":
+            from . import paraview
+
+            runs = [Path(r) for r in args.run_dirs]
+            rows = paraview.rank_cases(runs, part=args.part, checkpoint=args.checkpoint, pair_source=args.pair_source,
+                                       snapshots=args.snapshots, labels=args.labels, metric=args.metric)
+            out = (Path(args.out) if args.out else
+                   Path("analysis") / "paraview" / f"cases_{args.part}_{runs[0].name}_vs_{runs[1].name}.csv")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            paraview._write_csv(out, rows)
+            paraview.log_ranking(rows, args.top, args.metric, args.case)
             log.info("wrote %s", out)
             return 0
         elif args.command == "plot-analysis":
